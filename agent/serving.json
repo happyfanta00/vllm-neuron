@@ -1,0 +1,65 @@
+{
+ "comment": "NKI DeltaNet decode + decode-attention kernels; block_size 256 (8 KV pages per 2048-token table); single-shot prefill with nkilib attention_cte; DeltaNet prefill chunk 128; q and gate projected separately in decode (c=4/8 also in prefill). c=4/8 run the prefill delta rule (with the gated RMSNorm) on the NKI kernel; c=8 does the decode state update on the vector engine. Decode projects attention q/gate and DeltaNet [qkv|z] through contiguous weight copies (gpu_memory_utilization 0.8 for their HBM). c=1/4 fold in_proj_ba into the fused DeltaNet decode weight.",
+ "engine_args": {
+  "tensor_parallel_size": 4,
+  "gpu_memory_utilization": 0.8,
+  "max_model_len": 2048,
+  "max_num_batched_tokens": 2048,
+  "enable_prefix_caching": false,
+  "limit_mm_per_prompt": {
+   "image": 0,
+   "video": 0
+  },
+  "block_size": 256
+ },
+ "neuron_config": {
+  "on_device_sampling_config": {
+   "all_greedy": true
+  }
+ },
+ "env": {
+  "VLLM_NEURON_BACKEND": "neuron_native",
+  "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS": "1200",
+  "VLLM_NEURON_COMPILATION_TIMEOUT": "1800",
+  "QWEN3_5_DN_PREFILL_CHUNK": "128",
+  "QWEN3_5_DN_QKVZ_FUSED": "1",
+  "QWEN3_5_DECODE_BACKEND_OPTS": "--min-num-dma-engines-for-dge=16"
+ },
+ "per_concurrency": {
+  "1": {
+   "neuron_config": {
+    "num_seqs_buckets": [
+     1
+    ]
+   },
+   "env": {
+    "QWEN3_5_SPLIT_Q_GATE": "decode",
+    "QWEN3_5_DN_BA_FUSED": "1"
+   }
+  },
+  "4": {
+   "neuron_config": {
+    "num_seqs_buckets": [
+     4
+    ]
+   },
+   "env": {
+    "QWEN3_5_SPLIT_Q_GATE": "1",
+    "QWEN3_5_DN_PREFILL_KERNEL": "1",
+    "QWEN3_5_DN_BA_FUSED": "1"
+   }
+  },
+  "8": {
+   "neuron_config": {
+    "num_seqs_buckets": [
+     8
+    ]
+   },
+   "env": {
+    "QWEN3_5_SPLIT_Q_GATE": "1",
+    "QWEN3_5_DN_PREFILL_KERNEL": "1",
+    "QWEN3_5_DN_DECODE_VEC_OUTER": "1"
+   }
+  }
+ }
+}

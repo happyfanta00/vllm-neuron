@@ -57,7 +57,17 @@ from vllm_neuron.utils.weight_loader import (
 
 from .config import Qwen3_5Config, Qwen3_5TextConfig
 from .deltanet import Qwen3_5GatedDeltaNet
-from .flags import ABLATE_MIXERS, SEQUENCE_PARALLEL
+from .flags import (
+    ABLATE_MIXERS,
+    ATTN_DECODE_KERNEL,
+    ATTN_PREFILL_KERNEL,
+    ATTN_SINGLE_SHOT,
+    SEQUENCE_PARALLEL,
+    SPLIT_Q_GATE,
+    SPLIT_Q_GATE_PREFILL,
+    DN_QKVZ_FUSED,
+    DECODE_BACKEND_OPTS,
+)
 from .moe import Qwen3_5SparseMoeBlock
 
 HF_TEXT_PREFIX = "model.language_model"
@@ -66,6 +76,38 @@ LINEAR_ATTENTION = "linear_attention"
 
 # Query rows per block of the full-attention prefill (Qwen3_5Attention.forward_prefill).
 PREFILL_ATTN_BLOCK = 2048
+
+
+def _attention_cte(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Causal prefill attention on nkilib's ``attention_cte``: ``q`` ``[heads, T, d]``
+    (already scaled), ``k``/``v`` ``[kv_heads, T, d]`` -> ``[heads, T, d]``. float32
+    scores and softmax, bf16 probabilities for the value product (as the torch path)."""
+    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+    from vllm_neuron.functional.attention.attention_cte import jitted_attention_cte
+
+    return wrap_nki(jitted_attention_cte)[2](
+        q=q, k=k, v=v, scale=1.0, causal_mask=True, tp_q=True, tp_k=True, tp_out=False,
+        cache_softmax=False, softmax_dtype=torch.float32,
+    )
+
+
+def _is_prefill_chunk(metadata: dict) -> bool:
+    """Whether this prefill step may continue a sequence (segmented prefill).
+
+    The runner always passes ``cached_seq_len`` (a tensor, 0 for a whole prompt),
+    but a step can only continue a sequence when segmented prefill is configured,
+    i.e. ``kv_segment_size`` is set. Otherwise every prefill is single-shot and
+    takes the plain path (no prefix gather, no warm-state read).
+    """
+    if metadata.get("cached_seq_len") is None:
+        return False
+    return bool(metadata.get("kv_segment_size")) or not ATTN_SINGLE_SHOT
+
+
+def _can_run_kernel(x: torch.Tensor) -> bool:
+    from vllm_neuron.utils.neuron_utils import can_run_kernel
+
+    return can_run_kernel(x)
 
 
 class Qwen3_5RMSNorm(nn.Module):
@@ -247,6 +289,9 @@ class Qwen3_5Attention(nn.Module):
         self.o_proj_weight = nn.Parameter(
             torch.empty(self.o_size, self.hidden_size, dtype=self.dtype)
         )
+        # Decode copies of q_proj's query / gate halves, built after loading.
+        self.q_dec_weight: nn.Parameter | None = None
+        self.gate_dec_weight: nn.Parameter | None = None
         self.q_norm = Qwen3_5RMSNorm(self.head_dim, self.rms_norm_eps, self.dtype)
         self.k_norm = Qwen3_5RMSNorm(self.head_dim, self.rms_norm_eps, self.dtype)
 
@@ -292,8 +337,30 @@ class Qwen3_5Attention(nn.Module):
             ),
         )
 
+    def build_decode_weights(self) -> None:
+        """Contiguous copies of q_proj's query and gate columns for decode.
+
+        q_proj's columns are [query | gate] per head, so either half is a
+        strided view whose rows are ``head_dim``-element runs; decode streams
+        the weight once per step, and those short runs halve its DMA rate.
+        """
+        if not SPLIT_Q_GATE:
+            return
+        w = self.q_proj_weight.detach()
+        dev = w.device
+        w = w.cpu().view(self.hidden_size, self.num_heads_per_rank, 2, self.head_dim)
+        q = w[:, :, 0, :].reshape(self.hidden_size, self.q_size).contiguous()
+        g = w[:, :, 1, :].reshape(self.hidden_size, self.q_size).contiguous()
+        qkv = torch.cat([q, self.k_proj_weight.detach().cpu(), self.v_proj_weight.detach().cpu()], dim=1)
+        self.q_dec_weight = nn.Parameter(qkv.contiguous().to(dev), requires_grad=False)
+        self.gate_dec_weight = nn.Parameter(g.to(dev), requires_grad=False)
+
     def _qkv(
-        self, hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        decode: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """``hidden -> (q, k, v, gate)``, q/k normed and rotated.
 
@@ -303,24 +370,43 @@ class Qwen3_5Attention(nn.Module):
         """
         tokens = hidden_states.shape[0]
         hidden_states = hidden_states.to(self.dtype)
+        kv_done = False
 
-        qg = (hidden_states @ self.q_proj_weight).view(
-            tokens, self.num_heads_per_rank, 2 * self.head_dim
-        )
-        q, gate = qg.chunk(2, dim=-1)
-        gate = gate.reshape(tokens, self.q_size)
+        if decode and self.q_dec_weight is not None:
+            # Decode: the query and gate halves of q_proj as two contiguous
+            # matrices (``build_decode_weights``); the same products as the
+            # strided views below, with row-contiguous weight DMA.
+            qkv_ = hidden_states @ self.q_dec_weight  # [q | k | v]
+            q = qkv_[..., : self.q_size].reshape(tokens, self.num_heads_per_rank, self.head_dim)
+            k_lin = qkv_[..., self.q_size : self.q_size + self.kv_size]
+            v_lin = qkv_[..., self.q_size + self.kv_size :]
+            kv_done = True
+            gate = hidden_states @ self.gate_dec_weight
+        elif SPLIT_Q_GATE if decode else SPLIT_Q_GATE_PREFILL:
+            # q_proj's columns are [query | gate] per head: project the two halves
+            # separately, through strided views of the weight.
+            w = self.q_proj_weight.view(
+                self.hidden_size, self.num_heads_per_rank, 2, self.head_dim
+            )
+            q = (hidden_states @ w[:, :, 0, :].reshape(self.hidden_size, self.q_size)).view(
+                tokens, self.num_heads_per_rank, self.head_dim
+            )
+            gate = hidden_states @ w[:, :, 1, :].reshape(self.hidden_size, self.q_size)
+        else:
+            qg = (hidden_states @ self.q_proj_weight).view(
+                tokens, self.num_heads_per_rank, 2 * self.head_dim
+            )
+            q, gate = qg.chunk(2, dim=-1)
+            gate = gate.reshape(tokens, self.q_size)
 
+        if not kv_done:
+            k_lin = hidden_states @ self.k_proj_weight
+            v_lin = hidden_states @ self.v_proj_weight
         q = self.q_norm(q).transpose(0, 1)
         k = self.k_norm(
-            (hidden_states @ self.k_proj_weight).view(
-                tokens, self.num_kv_heads_per_rank, self.head_dim
-            )
+            k_lin.reshape(tokens, self.num_kv_heads_per_rank, self.head_dim)
         ).transpose(0, 1)
-        v = (
-            (hidden_states @ self.v_proj_weight)
-            .view(tokens, self.num_kv_heads_per_rank, self.head_dim)
-            .transpose(0, 1)
-        )
+        v = v_lin.reshape(tokens, self.num_kv_heads_per_rank, self.head_dim).transpose(0, 1)
 
         return (
             apply_partial_rotary(q, cos, sin),
@@ -403,13 +489,30 @@ class Qwen3_5Attention(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         metadata: dict,
     ) -> torch.Tensor:
-        if metadata.get("cached_seq_len") is not None:
+        if _is_prefill_chunk(metadata):
             return self.forward_prefill_chunk(hidden_states, position_embeddings, metadata)
         cos, sin = position_embeddings
         tokens = hidden_states.shape[0]
         q, k, v, gate = self._qkv(hidden_states, cos, sin)
 
         self._write_kv(k, v, metadata)
+
+        if (
+            ATTN_PREFILL_KERNEL
+            and self.num_kv_heads_per_rank == 1
+            and tokens % 128 == 0
+            and self.head_dim <= 512
+            and _can_run_kernel(q)
+        ):
+            attn_output = _attention_cte(q * self.scaling, k, v)  # [heads, T, dim]
+            attn_output = attn_output.transpose(0, 1).reshape(tokens, self.q_size)
+            output = self._finish(attn_output, gate)
+            if self.world_size > 1:
+                if SEQUENCE_PARALLEL:
+                    output = self.tp_group.reduce_scatter(output, dim=0)
+                else:
+                    self.tp_group.all_reduce(output)
+            return output.contiguous()
 
         k = k.repeat_interleave(self.num_kv_groups, dim=0)
         v = v.repeat_interleave(self.num_kv_groups, dim=0)
@@ -536,7 +639,7 @@ class Qwen3_5Attention(nn.Module):
         block_table = metadata["block_table_tensor"]
         num_reqs = block_table.shape[0]
         cos, sin = position_embeddings
-        q, k, v, gate = self._qkv(hidden_states, cos, sin)
+        q, k, v, gate = self._qkv(hidden_states, cos, sin, decode=True)
         self._write_kv(k, v, metadata)
 
         # Gather this batch's pages straight into the layout attention wants:
@@ -571,6 +674,33 @@ class Qwen3_5Attention(nn.Module):
             bt,
             torch.zeros_like(bt),  # the null block, kept zero
         )
+        if (
+            ATTN_DECODE_KERNEL
+            and nkh == 1
+            and self.q_replicas == 1
+            and self.head_dim % 128 == 0
+            and (blocks.shape[1] * block_size) % 128 == 0
+            and (block_size % 128 == 0 or 128 % block_size == 0)
+            and _can_run_kernel(blocks)
+        ):
+            from .kernels.attn_decode import attn_decode
+
+            # q [heads, reqs, dim] -> [reqs, heads, dim]; k, v [1, reqs, dim] -> [reqs, dim]
+            attn_output = attn_decode(
+                q.transpose(0, 1),
+                k[0],
+                v[0],
+                self.k_cache.reshape(num_blocks, block_size, self.head_dim),
+                self.v_cache.reshape(num_blocks, block_size, self.head_dim),
+                blocks,
+                positions,
+                self.scaling,
+            ).reshape(num_reqs, self.q_size)
+            output = self._finish(attn_output, gate)
+            if self.world_size > 1:
+                self.tp_group.all_reduce(output)
+            return output
+
         nh = self.num_heads_per_rank
         groups = self.num_kv_groups  # query heads per KV head
         rows = num_reqs * nkh  # one context row per (request, KV head)
@@ -1120,6 +1250,8 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
                 if not opts:
                     continue
                 arg = self._HLO2TENSORIZER_PREFIX + " ".join(opts)
+            if DECODE_BACKEND_OPTS and arg.startswith("--internal-backend-options="):
+                arg = arg + " " + DECODE_BACKEND_OPTS
             args.append(arg)
         # QWEN3_5_DENSE_DECODE_OPT_LEVEL overrides the level for measurement:
         # 27B needs >= 2 (it fails ISA validation at -O1); 2B compiles at any.
@@ -1249,6 +1381,11 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
                 rank_sharded[name] = tensor.to(target)
 
         self.load_state_dict(rank_sharded, strict=False, assign=True)
+        for layer in self.language_model.layers:
+            if not layer.is_linear_attention:
+                layer.self_attn.build_decode_weights()
+            elif DN_QKVZ_FUSED:
+                layer.linear_attn.build_decode_weights()
 
 
 __all__ = ["Qwen3_5ForCausalLM", "Qwen3_5TextModel"]

@@ -43,6 +43,12 @@ from vllm_neuron.utils.weight_loader import (
 
 from .config import Qwen3_5TextConfig
 from .flags import (
+    DN_DECODE_KERNEL,
+    DN_DECODE_VEC_OUTER,
+    DN_PREFILL_KERNEL,
+    DN_PREFILL_CHUNK,
+    DN_SINGLE_SHOT,
+    DN_BA_FUSED,
     SEQUENCE_PARALLEL,
     nki_delta_rule_enabled,
     nki_delta_rule_variant,
@@ -50,7 +56,7 @@ from .flags import (
 
 # Chunk length for the prefill recurrence. 64 is what HF's reference kernel
 # uses, and the UT-transform inverse below assumes a power of two.
-_CHUNK_SIZE = 64
+_CHUNK_SIZE = DN_PREFILL_CHUNK
 
 
 # ---------------------------------------------------------------------------
@@ -654,6 +660,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.dt_bias = nn.Parameter(torch.empty(self.num_v_heads, dtype=torch.float32))
         self.A_log = nn.Parameter(torch.empty(self.num_v_heads, dtype=torch.float32))
         self.norm_weight = nn.Parameter(torch.empty(self.head_v_dim, dtype=self.dtype))
+        self.qkvz_dec_weight: nn.Parameter | None = None
         self.out_proj_weight = nn.Parameter(
             torch.empty(self.value_dim, self.hidden_size, dtype=self.dtype)
         )
@@ -868,14 +875,38 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
     # ── Shared pieces ────────────────────────────────────────────────────
 
+    def build_decode_weights(self) -> None:
+        """A contiguous [qkv | z] (or [qkv | z | ba | 0]) copy of the input projections for decode.
+
+        With ``ba`` the copy is zero-padded to a multiple of 512 columns: at its
+        own width the fused matmul compiles to a much slower schedule.
+        """
+        a, b = self.in_proj_qkv_weight.detach(), self.in_proj_z_weight.detach()
+        parts = [a.cpu(), b.cpu()]
+        if DN_BA_FUSED:
+            c = self.in_proj_ba_weight.detach().cpu()
+            width = a.shape[1] + b.shape[1] + c.shape[1]
+            parts += [c, torch.zeros(c.shape[0], (-width) % 512, dtype=c.dtype)]
+        w = torch.cat(parts, dim=1).contiguous()
+        self.qkvz_dec_weight = nn.Parameter(w.to(a.device), requires_grad=False)
+
     def _project(
-        self, hidden_states: torch.Tensor
+        self, hidden_states: torch.Tensor, decode: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """``hidden -> (qkv, z, beta, g)``. ``beta``/``g`` come back float32."""
         hidden_states = hidden_states.to(self.dtype)
-        qkv = hidden_states @ self.in_proj_qkv_weight
-        z = hidden_states @ self.in_proj_z_weight
-        ba = hidden_states @ self.in_proj_ba_weight
+        if decode and self.qkvz_dec_weight is not None:
+            qkvz = hidden_states @ self.qkvz_dec_weight
+            zc = self.conv_dim + self.value_dim
+            qkv, z = qkvz[..., : self.conv_dim], qkvz[..., self.conv_dim : zc]
+            if DN_BA_FUSED:
+                ba = qkvz[..., zc : zc + 2 * self.num_v_heads]
+            else:
+                ba = hidden_states @ self.in_proj_ba_weight
+        else:
+            qkv = hidden_states @ self.in_proj_qkv_weight
+            z = hidden_states @ self.in_proj_z_weight
+            ba = hidden_states @ self.in_proj_ba_weight
         # Plain slices, not ``Tensor.split``: ``split(sizes, dim=-1)`` silently
         # miscompiles on Neuron. Verified with a device probe — the
         # device result is unrelated to the CPU one (relative error 1.2-1.4)
@@ -1073,7 +1104,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             dtype=torch.float32,
             device=device,
         )
+        # Only a segmented prefill continues a sequence (see model._is_prefill_chunk).
         prior = metadata.get("cached_seq_len")
+        if DN_SINGLE_SHOT and not metadata.get("kv_segment_size"):
+            prior = None
         if prior is not None:
             cached_conv, cached_state = self._read_states(page_idx)
             warm = prior.reshape(1) > 0
@@ -1094,15 +1128,43 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         def to_bht(x: torch.Tensor) -> torch.Tensor:
             return x.unsqueeze(0).transpose(1, 2).float()
 
-        core, final_state = chunk_gated_delta_rule(
-            l2norm(to_bht(q)),
-            l2norm(to_bht(k)),
-            to_bht(v),
-            g.unsqueeze(0).transpose(1, 2),
-            beta.unsqueeze(0).transpose(1, 2),
-            initial_state,
-        )
-        core = core.squeeze(0).transpose(0, 1)  # [T, heads, head_v_dim]
+        from vllm_neuron.utils.neuron_utils import can_run_kernel
+
+        if (
+            DN_PREFILL_KERNEL
+            and conv_prev is None
+            and num_tokens % 128 == 0
+            and self.head_k_dim == 128
+            and self.head_v_dim == 128
+            and can_run_kernel(q)
+        ):
+            from .kernels.deltanet_prefill import chunk_gated_delta_rule_nki
+
+            # The kernel also applies the gated RMSNorm of ``_output``; it returns
+            # [heads, T, head_v_dim] bf16, ready for out_proj.
+            normed, final_state = chunk_gated_delta_rule_nki(
+                l2norm(to_bht(q)),
+                l2norm(to_bht(k)),
+                to_bht(v),
+                g.unsqueeze(0).transpose(1, 2),
+                beta.unsqueeze(0).transpose(1, 2),
+                z.reshape(num_tokens, self.num_v_heads, self.head_v_dim).transpose(0, 1),
+                self.norm_weight,
+                self.rms_norm_eps,
+            )
+            core = None
+        else:
+            normed = None
+            core, final_state = chunk_gated_delta_rule(
+                l2norm(to_bht(q)),
+                l2norm(to_bht(k)),
+                to_bht(v),
+                g.unsqueeze(0).transpose(1, 2),
+                beta.unsqueeze(0).transpose(1, 2),
+                initial_state,
+            )
+        if normed is None:
+            core = core.squeeze(0).transpose(0, 1)  # [T, heads, head_v_dim]
 
         # Persist state for the one sequence being prefilled. The conv window is
         # the *pre*-conv q/k/v at the last ``kernel - 1`` real positions; where
@@ -1120,13 +1182,98 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
         self._write_states(page_idx, new_conv_state.unsqueeze(0), final_state)
 
-        output = self._output(core, z, num_tokens)
+        if normed is None:
+            output = self._output(core, z, num_tokens)
+        else:
+            output = normed.transpose(0, 1).reshape(num_tokens, self.value_dim) @ self.out_proj_weight
         if self.world_size > 1:
             if SEQUENCE_PARALLEL:
                 output = self.tp_group.reduce_scatter(output, dim=0)
             else:
                 self.tp_group.all_reduce(output)
         return output.contiguous()
+
+    def _use_decode_kernel(self, x: torch.Tensor) -> bool:
+        from vllm_neuron.utils.neuron_utils import can_run_kernel
+
+        if not DN_DECODE_KERNEL or self.state_a.dim() != 3:
+            return False  # QWEN3_5_DN_KERNEL=0: the torch recurrence below
+        R = self.state_a.shape[-1]
+        rows = self.state_a.shape[1]
+        crow = self.conv_numel // R
+        return (
+            R == 128
+            and self.head_k_dim == R
+            and self.head_v_dim == R
+            and self.conv_numel % R == 0
+            and 0 < crow < rows
+            and crow + self.num_v_heads * R <= 2 * rows
+            # The kernel steps every page of the pool: only for the dedicated pool
+            # (one page per batch slot), whose pages all fit in SBUF.
+            and 1 <= self.state_a.shape[0] - 1 <= 32
+            and can_run_kernel(x)
+        )
+
+    def _forward_decode_kernel(self, qkv, z, beta, g, state_idx, live, num_reqs):
+        """``forward_decode`` with the recurrence in ``kernels/deltanet_decode.py``.
+
+        The kernel steps every page 1..P-1 of the (small, dedicated) state pool in page
+        order, so its DMAs have static addresses. Requests are mapped to pages with a
+        one-hot ``[pages, reqs]`` match (exact: one non-zero term per sum); pages no
+        live request uses this step are written back unchanged.
+        """
+        from .kernels.deltanet_decode import deltanet_decode_step
+
+        n = num_reqs
+        R = self.state_a.shape[-1]
+        crow = self.conv_numel // R
+        npg = self.state_a.shape[0] - 1
+        H = self.num_v_heads
+        # onehot[p, r]: request r uses page p + 1 this step.
+        page_ids = torch.arange(1, npg + 1, device=state_idx.device, dtype=state_idx.dtype)
+        onehot = (page_ids.view(npg, 1) == state_idx.view(1, n)) & live.view(1, n)
+        oh = onehot.to(torch.float32)
+        used = oh.sum(dim=1)  # [npg], 0 or 1
+
+        def to_pages(x):  # [n, ...] -> [npg, ...]
+            flat = x.reshape(n, -1).float()
+            return (oh.unsqueeze(-1) * flat.unsqueeze(0)).sum(dim=1).reshape((npg,) + x.shape[1:])
+
+        conv_all = self.state_a[1:, :crow, :]  # [npg, crow, R]: every page's conv window
+        conv_prev = (oh.t().unsqueeze(-1) * conv_all.reshape(1, npg, -1)).sum(dim=1)
+        conv_prev = conv_prev.reshape(n, self.conv_kernel_size - 1, self.conv_dim).to(qkv.dtype)
+        w = self.conv1d_weight
+        last = self.conv_kernel_size - 1
+        mixed = conv_prev[:, 0] * w[:, 0]
+        for tap in range(1, last):
+            mixed = mixed + conv_prev[:, tap] * w[:, tap]
+        mixed = F.silu(mixed + qkv * w[:, last])
+
+        q, k, v = self._split_heads(mixed, (n,))
+        q = l2norm(q.float()) * (self.head_k_dim**-0.5)
+        k = l2norm(k.float())
+        v = v.float()
+        eg = g.exp()  # [n, H]
+        beta_v = beta.unsqueeze(-1).expand(n, H, R)
+        conv_new = torch.cat([conv_prev[:, 1:], qkv.unsqueeze(1)], dim=1).float().reshape(n, crow, R)
+
+        keep = (1.0 - used).view(npg, 1)
+        core = deltanet_decode_step(
+            self.state_a,
+            self.state_b,
+            to_pages(q),
+            to_pages(k),
+            to_pages(v),
+            to_pages(beta_v),
+            to_pages(eg) + keep,
+            to_pages(conv_new) + keep.view(npg, 1, 1) * conv_all,
+            vec_outer=DN_DECODE_VEC_OUTER,
+        )  # [npg, H, R]
+        core = (oh.t().unsqueeze(-1) * core.reshape(1, npg, -1)).sum(dim=1).reshape(n, H, R)
+        output = self._output(core, z, n)
+        if self.world_size > 1:
+            self.tp_group.all_reduce(output)
+        return output
 
     def forward_decode(
         self, hidden_states: torch.Tensor, metadata: dict
@@ -1142,8 +1289,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 f"stepped once per draft token."
             )
 
-        qkv, z, beta, g = self._project(hidden_states)
+        qkv, z, beta, g = self._project(hidden_states, decode=True)
         state_idx, live = self.state_indices(metadata, num_reqs)
+        if self._use_decode_kernel(qkv):
+            return self._forward_decode_kernel(qkv, z, beta, g, state_idx, live, num_reqs)
 
         # Depthwise conv over the cached tail plus this token, unrolled tap by
         # tap exactly as ``_causal_conv`` does for prefill.
