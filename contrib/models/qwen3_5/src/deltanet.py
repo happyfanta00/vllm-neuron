@@ -43,6 +43,7 @@ from vllm_neuron.utils.weight_loader import (
 
 from .config import Qwen3_5TextConfig
 from .flags import (
+    DN_DECODE_AR_KERNEL,
     DN_DECODE_KERNEL,
     DN_DECODE_VEC_OUTER,
     DN_PREFILL_KERNEL,
@@ -1272,7 +1273,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         core = (oh.t().unsqueeze(-1) * core.reshape(1, npg, -1)).sum(dim=1).reshape(n, H, R)
         output = self._output(core, z, n)
         if self.world_size > 1:
-            self.tp_group.all_reduce(output)
+            if DN_DECODE_AR_KERNEL:
+                from .kernels.fused_ar import kernel_all_reduce
+
+                output = kernel_all_reduce(output, tuple(self.tp_group.ranks))
+            else:
+                self.tp_group.all_reduce(output)
         return output
 
     def forward_decode(

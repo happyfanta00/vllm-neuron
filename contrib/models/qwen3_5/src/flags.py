@@ -94,6 +94,11 @@ DN_PREFILL_KERNEL = os.environ.get("QWEN3_5_DN_PREFILL_KERNEL", "0") == "1"
 # row broadcast by one ones-matmul per 4 heads) instead of a K=1 matmul per head.
 DN_DECODE_VEC_OUTER = os.environ.get("QWEN3_5_DN_DECODE_VEC_OUTER", "0") == "1"
 
+# DeltaNet decode (kernel path): all-reduce the block output in an NKI kernel
+# (kernels/fused_ar.py) instead of the compiler's all-reduce. Step 1 of the fused
+# DeltaNet + MLP kernel: checks that an in-kernel collective works at TP4 / LNC2.
+DN_DECODE_AR_KERNEL = os.environ.get("QWEN3_5_DN_DECODE_AR_KERNEL", "0") == "1"
+
 # Chunk length of the prefill delta rule (a power of two dividing the bucket).
 DN_PREFILL_CHUNK = int(os.environ.get("QWEN3_5_DN_PREFILL_CHUNK", "64"))
 
@@ -137,6 +142,7 @@ __all__ = [
     "DN_SINGLE_SHOT",
     "DN_PREFILL_CHUNK",
     "DN_DECODE_VEC_OUTER",
+    "DN_DECODE_AR_KERNEL",
     "DN_PREFILL_KERNEL",
     "SEQUENCE_PARALLEL",
     "nki_delta_rule_enabled",
