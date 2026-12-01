@@ -7360,6 +7360,37 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
     # ------------------------------------------------------------------------
     # MODEL EXECUTION
     # ------------------------------------------------------------------------
+    def _skip_materialize_for_new_prefill(self, scheduler_output) -> bool:
+        """Whether this step may leave the previous async output unmaterialized.
+
+        VLLM_NEURON_ASYNC_NEW_PREFILL=1 (default off): when the step schedules
+        only new requests (no cached / running request, no spec decode), its
+        input_ids are the new prompts and read no token of the previous step.
+        Materializing the previous output here would make the host wait for the
+        previous NEFF before preparing this one, serializing host and device on
+        back-to-back prefills. The skipped output stays queued in
+        ``_deferred_async_outputs``; the async-output thread delivers its tokens,
+        and the next real materialize drains the queue in order first.
+        """
+        if os.environ.get("VLLM_NEURON_ASYNC_NEW_PREFILL", "0") != "1":
+            return False
+        if self.speculative_config is not None:
+            return False
+        cached = scheduler_output.scheduled_cached_reqs
+        if getattr(cached, "req_ids", None) and len(cached.req_ids) > 0:
+            return False
+        if getattr(cached, "resumed_req_ids", None):
+            return False
+        new_ids = {r.req_id for r in scheduler_output.scheduled_new_reqs}
+        if not new_ids or set(scheduler_output.num_scheduled_tokens.keys()) != new_ids:
+            return False
+        async_output = self.async_execution_buffer.get("async_output")
+        if async_output is not None:
+            if not hasattr(self, "_deferred_async_outputs"):
+                self._deferred_async_outputs = []
+            self._deferred_async_outputs.append(async_output)
+        return True
+
     def _materialize_pending_async_output(self, reason: str) -> bool:
         """Materialize the previous async step if it has not been consumed.
 
@@ -7380,6 +7411,17 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         async_output = self.async_execution_buffer.get("async_output")
         if async_output is None:
             return False
+
+        # Outputs whose materialize a new-requests-only prefill step skipped
+        # (_skip_materialize_for_new_prefill): materialize them first, in step
+        # order, so that every earlier token is in the CPU request state before
+        # this rebuild reads it. get_output() is idempotent (locked).
+        deferred = getattr(self, "_deferred_async_outputs", None)
+        if deferred:
+            for pending in deferred:
+                if pending is not async_output:
+                    pending.get_output()
+            deferred.clear()
 
         # Don't materialize an intermediate segmented-prefill chunk on the
         # worker submit thread. Its readback would sit between consecutive
@@ -7656,6 +7698,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                         # change stays correct. A spec-to-non-spec change cannot reach here,
                         # because the reorder needs a non-spec step.
                         self._batch_composition_changed = False
+                        self._transition_bonus_tensor = None
+                    elif self._skip_materialize_for_new_prefill(scheduler_output):
+                        # Only new requests' prefills: their inputs are the prompts,
+                        # none of the previous step's sampled tokens.
+                        self._batch_composition_changed = True
                         self._transition_bonus_tensor = None
                     else:
                         self._materialize_pending_async_output(
