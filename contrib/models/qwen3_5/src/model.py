@@ -58,6 +58,7 @@ from vllm_neuron.utils.weight_loader import (
 from .config import Qwen3_5Config, Qwen3_5TextConfig
 from .deltanet import Qwen3_5GatedDeltaNet
 from .flags import (
+    DN_DECODE_VEC_OUTER,
     ABLATE_MIXERS,
     ATTN_DECODE_KERNEL,
     ATTN_PREFILL_KERNEL,
@@ -65,6 +66,7 @@ from .flags import (
     SEQUENCE_PARALLEL,
     SPLIT_Q_GATE,
     SPLIT_Q_GATE_PREFILL,
+    DN_LAYER_KERNEL,
     DN_FRONT_KERNEL,
     DN_QKVZ_FUSED,
     DECODE_BACKEND_OPTS,
@@ -866,6 +868,17 @@ class Qwen3_5DecoderLayer(nn.Module):
             "delta" if self.is_linear_attention else "attn"
         )
 
+        if (
+            DN_LAYER_KERNEL
+            and is_decode
+            and not ablate
+            and not self.is_moe
+            and self.is_linear_attention
+            and self.linear_attn.front_w_in is not None
+            and self.linear_attn._use_decode_kernel(hidden_states)
+        ):
+            return self._forward_decode_layer_kernel(hidden_states, metadata)
+
         residual = hidden_states
         if not ablate:
             hidden_states = self.input_layernorm(hidden_states)
@@ -892,6 +905,42 @@ class Qwen3_5DecoderLayer(nn.Module):
             hidden_states = self.post_attention_layernorm(hidden_states)
             hidden_states = self.mlp(hidden_states, is_prefill=not is_decode)
         return residual + hidden_states
+
+    def _forward_decode_layer_kernel(self, hidden_states: torch.Tensor, metadata: dict) -> torch.Tensor:
+        """The whole layer of a decode step in kernels/dn_layer.py (DN_LAYER_KERNEL)."""
+        from .kernels.dn_layer import dn_layer_step
+
+        la = self.linear_attn
+        n = hidden_states.shape[0]
+        if metadata["block_table_tensor"].shape[0] != n:
+            raise NotImplementedError("the DeltaNet layer kernel expects one token per request")
+        state_idx, live = la.state_indices(metadata, n)
+        npg = la.state_a.shape[0] - 1
+        page_ids = torch.arange(1, npg + 1, device=state_idx.device, dtype=state_idx.dtype)
+        oh = ((page_ids.view(npg, 1) == state_idx.view(1, n)) & live.view(1, n)).to(torch.float32)
+        keep = (1.0 - oh.sum(dim=1)).view(npg, 1)
+        H = la.num_v_heads
+        return dn_layer_step(
+            hidden_states.to(la.dtype),
+            self.input_layernorm.weight.view(1, -1),
+            self.post_attention_layernorm.weight.view(1, -1),
+            la.front_w_in,
+            la.front_conv_w,
+            la.A_log.view(1, H),
+            la.dt_bias.view(1, H),
+            la.norm_weight.view(1, -1),
+            la.out_proj_weight,
+            self.mlp.gate_proj_weight,
+            self.mlp.up_proj_weight,
+            self.mlp.down_proj_weight,
+            la.state_a,
+            la.state_b,
+            oh,
+            keep,
+            tuple(la.tp_group.ranks),
+            self.input_layernorm.variance_epsilon,
+            vec_outer=DN_DECODE_VEC_OUTER,
+        )
 
 
 class Qwen3_5TextModel(nn.Module):
@@ -1385,7 +1434,7 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
         for layer in self.language_model.layers:
             if not layer.is_linear_attention:
                 layer.self_attn.build_decode_weights()
-            elif DN_QKVZ_FUSED or DN_FRONT_KERNEL:
+            elif DN_QKVZ_FUSED or DN_FRONT_KERNEL or DN_LAYER_KERNEL:
                 layer.linear_attn.build_decode_weights()
 
 

@@ -45,6 +45,7 @@ from .config import Qwen3_5TextConfig
 from .flags import (
     DN_DECODE_AR_KERNEL,
     DN_FRONT_KERNEL,
+    DN_LAYER_KERNEL,
     DN_DECODE_KERNEL,
     DN_DECODE_VEC_OUTER,
     DN_PREFILL_KERNEL,
@@ -887,7 +888,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         own width the fused matmul compiles to a much slower schedule.
         """
         a, b = self.in_proj_qkv_weight.detach(), self.in_proj_z_weight.detach()
-        if DN_FRONT_KERNEL and self._front_shapes_ok():
+        if (DN_FRONT_KERNEL or DN_LAYER_KERNEL) and self._front_shapes_ok():
             from .kernels.dn_front import build_front_weights
 
             w_in, conv_w = build_front_weights(

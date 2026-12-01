@@ -104,6 +104,12 @@ DN_DECODE_AR_KERNEL = os.environ.get("QWEN3_5_DN_DECODE_AR_KERNEL", "0") == "1"
 # Builds a per-core head-aligned input projection copy in place of the [qkv | z] copy.
 DN_FRONT_KERNEL = os.environ.get("QWEN3_5_DN_FRONT_KERNEL", "0") == "1"
 
+# A whole DeltaNet decoder layer (input norm, mixer, out_proj, all-reduce, residual,
+# post-attention norm, MLP, all-reduce, residual) of a decode step in one NKI kernel
+# (kernels/dn_layer.py). Fused-kernel step 3c. Builds the same weight copies as
+# DN_FRONT_KERNEL.
+DN_LAYER_KERNEL = os.environ.get("QWEN3_5_DN_LAYER_KERNEL", "0") == "1"
+
 # Chunk length of the prefill delta rule (a power of two dividing the bucket).
 DN_PREFILL_CHUNK = int(os.environ.get("QWEN3_5_DN_PREFILL_CHUNK", "64"))
 
@@ -149,6 +155,7 @@ __all__ = [
     "DN_DECODE_VEC_OUTER",
     "DN_DECODE_AR_KERNEL",
     "DN_FRONT_KERNEL",
+    "DN_LAYER_KERNEL",
     "DN_PREFILL_KERNEL",
     "SEQUENCE_PARALLEL",
     "nki_delta_rule_enabled",
