@@ -110,6 +110,11 @@ DN_FRONT_KERNEL = os.environ.get("QWEN3_5_DN_FRONT_KERNEL", "0") == "1"
 # DN_FRONT_KERNEL.
 DN_LAYER_KERNEL = os.environ.get("QWEN3_5_DN_LAYER_KERNEL", "0") == "1"
 
+# Recurrent state at an aligned page offset: it starts at row (half rows - 128 * core 0's value
+# heads) instead of right after the conv window, so that each core's heads lie in one page
+# half and its state DMAs are one per request (Qwen3_5GatedDeltaNet.bind_state).
+DN_ALIGNED_STATE = os.environ.get("QWEN3_5_DN_ALIGNED_STATE", "0") == "1"
+
 # Chunk length of the prefill delta rule (a power of two dividing the bucket).
 DN_PREFILL_CHUNK = int(os.environ.get("QWEN3_5_DN_PREFILL_CHUNK", "64"))
 
@@ -156,6 +161,7 @@ __all__ = [
     "DN_DECODE_AR_KERNEL",
     "DN_FRONT_KERNEL",
     "DN_LAYER_KERNEL",
+    "DN_ALIGNED_STATE",
     "DN_PREFILL_KERNEL",
     "SEQUENCE_PARALLEL",
     "nki_delta_rule_enabled",

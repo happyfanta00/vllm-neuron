@@ -74,6 +74,7 @@ def _deltanet_decode_kernel(
     eg: Tensor,
     conv_new: Tensor,
     vec_outer: int,
+    rec_row0: int = -1,
 ):
     """One decode step for EVERY page 1..P-1 of the pool, in page order (static DMA).
 
@@ -107,7 +108,9 @@ def _deltanet_decode_kernel(
 
     # ---- state pages 1..n -> S_sb [dk, bh, dv]
     S_sb = nl.ndarray((_R, nbh, _R), dtype=nl.float32, buffer=nl.sbuf)
-    runs = _head_runs(h0, h0 + Hc, crow, rows)
+    # the recurrent state starts at page row rec_row0 (right after the conv window by default;
+    # Qwen3_5GatedDeltaNet.bind_state may align it so that no core's heads straddle the halves)
+    runs = _head_runs(h0, h0 + Hc, crow if rec_row0 < 0 else rec_row0, rows)
     for b in range(n):
         for half, j0, j1, k0, k1, row0 in runs:
             src_t = state_a if half == 0 else state_b
@@ -259,7 +262,8 @@ def _deltanet_decode_kernel(
     return out, state_a, state_b
 
 
-def deltanet_decode_step(state_a, state_b, q, k, v, beta, eg, conv_new, vec_outer: bool = False) -> Tensor:
+def deltanet_decode_step(state_a, state_b, q, k, v, beta, eg, conv_new, vec_outer: bool = False,
+                         rec_row0: int = -1) -> Tensor:
     """See ``_deltanet_decode_kernel``. Per page 1..P-1: ``q``/``k``/``v``/``beta`` ``[Np, H, 128]``, ``eg`` ``[Np, H]``."""
     n, H, R = q.shape
     out, _, _ = wrap_nki(_deltanet_decode_kernel)[2](
@@ -273,5 +277,6 @@ def deltanet_decode_step(state_a, state_b, q, k, v, beta, eg, conv_new, vec_oute
         eg=eg.contiguous(),
         conv_new=conv_new.contiguous(),
         vec_outer=int(vec_outer),
+        rec_row0=int(rec_row0),
     )
     return out.view(n, H, R)

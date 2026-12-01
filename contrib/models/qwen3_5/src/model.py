@@ -994,6 +994,7 @@ class Qwen3_5DecoderLayer(nn.Module):
             self.input_layernorm.variance_epsilon,
             vec_outer=DN_DECODE_VEC_OUTER,
             heads=(la.num_k_heads, la.num_v_heads),
+            rec_row0=la.rec_offset // la._STATE_ROW,
         )
 
 

@@ -43,6 +43,7 @@ from vllm_neuron.utils.weight_loader import (
 
 from .config import Qwen3_5TextConfig
 from .flags import (
+    DN_ALIGNED_STATE,
     DN_DECODE_AR_KERNEL,
     DN_FRONT_KERNEL,
     DN_LAYER_KERNEL,
@@ -679,6 +680,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.state_b: torch.Tensor | None = None
         self.conv_numel = (self.conv_kernel_size - 1) * self.conv_dim
         self.rec_numel = self.num_v_heads * self.head_k_dim * self.head_v_dim
+        # where the recurrent state starts in a page (floats); bind_state may align it
+        self.rec_offset = self.conv_numel
 
         set_weight_loader(
             self.in_proj_qkv_weight,
@@ -761,6 +764,15 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             state_a = state_a.view(state_a.shape[0], half // R, R)
             state_b = state_b.view(state_b.shape[0], half // R, R)
         self.state_a, self.state_b = state_a, state_b
+        self.rec_offset = self.conv_numel
+        if DN_ALIGNED_STATE and state_a.dim() == 3:
+            from .kernels.dn_front import core_heads
+
+            rows = state_a.shape[1]
+            vh0 = core_heads(self.num_k_heads, self.num_v_heads, 0)[2]
+            row0 = rows - vh0 * R
+            if row0 * R >= self.conv_numel and row0 * R + self.rec_numel <= 2 * half:
+                self.rec_offset = row0 * R
 
     def _use_state_kernel(self, x: torch.Tensor, side: str) -> bool:
         """Move state pages with ``kernels/state_cache.py`` for ``side`` ("read" / "write")?
@@ -803,7 +815,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         conv = page[:, : self.conv_numel].reshape(
             n, self.conv_kernel_size - 1, self.conv_dim
         )
-        rec = page[:, self.conv_numel : self.conv_numel + self.rec_numel].reshape(
+        rec = page[:, self.rec_offset : self.rec_offset + self.rec_numel].reshape(
             n, self.num_v_heads, self.head_k_dim, self.head_v_dim
         )
         return conv, rec
@@ -825,7 +837,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if self._use_state_kernel(indices, "write"):
             from .kernels.state_cache import can_scatter_split, scatter_state_split
 
-            if can_scatter_split(self.state_a, self.conv_numel, self.rec_numel):
+            if self.rec_offset == self.conv_numel and can_scatter_split(self.state_a, self.conv_numel, self.rec_numel):
                 r = self.state_a.shape[-1]
                 conv_rows = conv.reshape(n, -1, r).float()
                 rec_rows = rec.reshape(n, -1, r).float()
@@ -835,7 +847,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     conv_rows, rec_rows = conv_rows * keep, rec_rows * keep
                 scatter_state_split(self.state_a, self.state_b, conv_rows, rec_rows, indices)
                 return
-        page = torch.cat([conv.reshape(n, -1).float(), rec.reshape(n, -1).float()], dim=1)
+        gap = self.rec_offset - self.conv_numel
+        parts = [conv.reshape(n, -1).float()]
+        if gap:
+            parts.append(torch.zeros(n, gap, dtype=torch.float32, device=conv.device))
+        page = torch.cat(parts + [rec.reshape(n, -1).float()], dim=1)
         if live is not None:
             # The page is finite, so multiplying by 0 is exact.
             page = page * live.view(n, 1).to(page.dtype)
@@ -1272,7 +1288,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and self.head_v_dim == R
             and self.conv_numel % R == 0
             and 0 < crow < rows
-            and crow + self.num_v_heads * R <= 2 * rows
+            and self.rec_offset // R + self.num_v_heads * R <= 2 * rows
             # The kernel steps every page of the pool: only for the dedicated pool
             # (one page per batch slot), whose pages all fit in SBUF.
             and 1 <= self.state_a.shape[0] - 1 <= 32
@@ -1333,6 +1349,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             to_pages(eg) + keep,
             to_pages(conv_new) + keep.view(npg, 1, 1) * conv_all,
             vec_outer=DN_DECODE_VEC_OUTER,
+            rec_row0=self.rec_offset // R,
         )  # [npg, H, R]
         core = (oh.t().unsqueeze(-1) * core.reshape(1, npg, -1)).sum(dim=1).reshape(n, H, R)
         output = self._output(core, z, n)

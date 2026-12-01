@@ -123,7 +123,9 @@ class _WeightStream:
                                    moving=wt[0:kp, a:e], accumulate=(kt > 0))
             for b in range(nb):
                 a, e = b * 512, min(width, (b + 1) * 512)
-                nisa.tensor_copy(dst=out_sb[0:n, g0 + a:g0 + e], src=ps[b][0:n, 0:e - a], engine=_VE)
+                # PSUM -> SBUF copies of the projections: left to the compiler (on the vector engine
+                # they compete with the front-end ops, see QWEN3_5_DN_LAYER_VEC)
+                nisa.tensor_copy(dst=out_sb[0:n, g0 + a:g0 + e], src=ps[b][0:n, 0:e - a])
 
 
 def _rmsnorm(dst_bf, h_sb, w_bf, n, H, eps):
@@ -213,7 +215,7 @@ def _swap_halves(half_sb, c, W, n, tag, dtype):
 def _layer_body(
     c, n_prgs, h_sb, ln1_w, ln2_w, w_in, conv_w, a_log, dt_bias, norm_w, w_out, w_gate, w_up, w_down,
     state_a, state_b, oh, oh_t, keep, pages, rg, eps, vec_outer, ws, in_pool, out_pool, mlp_pool, tag, debug=0,
-    heads=None,
+    heads=None, rec_row0=-1,
 ):
     """One decoder layer on the rows ``h_sb`` [n, H] bf16 @ SBUF; returns the next rows [n, H] @ SBUF.
 
@@ -246,7 +248,7 @@ def _layer_body(
     # The recurrence (kernels/gdr_paged.py) addresses each request's page through a register.
     # Its state loads come first in the scalar queue's program order, so they run during the
     # input projection and do not wait for the conv window writes below.
-    runs = _head_runs(h0, h0 + _VH, crow, rows)
+    runs = _head_runs(h0, h0 + _VH, crow if rec_row0 < 0 else rec_row0, rows)
     early = gdr.early_state(state_a, state_b, runs, pages, _VH, _R) if gdr.early_state_fits(n, _VH) else None
 
     # ======================= small operands =======================
@@ -476,7 +478,7 @@ def _dn_layers_kernel(
     ln1_w_1=None, ln2_w_1=None, w_in_1=None, conv_w_1=None, a_log_1=None, dt_bias_1=None, norm_w_1=None, w_out_1=None, w_gate_1=None, w_up_1=None, w_down_1=None, state_a_1=None, state_b_1=None, oh_1=None, oh_t_1=None, keep_1=None, pages_1=None,
     ln1_w_2=None, ln2_w_2=None, w_in_2=None, conv_w_2=None, a_log_2=None, dt_bias_2=None, norm_w_2=None, w_out_2=None, w_gate_2=None, w_up_2=None, w_down_2=None, state_a_2=None, state_b_2=None, oh_2=None, oh_t_2=None, keep_2=None, pages_2=None,
     replica_groups: tuple = (), eps: float = 1e-6, vec_outer: int = 0, debug: int = 0, nbuf_in: int = 12, nbuf_mlp: int = 20,
-    heads: tuple = (4, 12),
+    heads: tuple = (4, 12), rec_row0: int = -1,
 ):
     """Up to three consecutive DeltaNet decoder layers of a decode step (see the module docstring).
 
@@ -514,7 +516,7 @@ def _dn_layers_kernel(
     nisa.dma_copy(dst=h_sb, src=h, **_X)
     for li, t in enumerate(layers):
         h_sb = _layer_body(c, n_prgs, h_sb, *t, rg, eps, vec_outer, ws, in_pool, out_pool, mlp_pool, f"L{li}",
-                           debug=debug, heads=tuple(heads))
+                           debug=debug, heads=tuple(heads), rec_row0=rec_row0)
     out = nl.ndarray((n, H), dtype=h.dtype, buffer=nl.shared_hbm)
     nisa.dma_copy(dst=out[0:n, c * Hc:(c + 1) * Hc], src=h_sb[0:n, c * Hc:(c + 1) * Hc], **_X)
     states = []
@@ -527,7 +529,7 @@ _wrapped = wrap_nki(_dn_layers_kernel)
 
 
 def dn_layers_step(h, layers: list, ranks: tuple, eps: float, vec_outer: bool = False, debug: int = 0,
-                   nbuf_in: int = 12, nbuf_mlp: int = 20, heads: tuple | None = None):
+                   nbuf_in: int = 12, nbuf_mlp: int = 20, heads: tuple | None = None, rec_row0: int = -1):
     """Run up to MAX_LAYERS consecutive DeltaNet layers of a decode step in one kernel call.
 
     ``layers``: one dict per layer with the LAYER_ARGS names (``oh_t`` may be omitted).
@@ -546,15 +548,15 @@ def dn_layers_step(h, layers: list, ranks: tuple, eps: float, vec_outer: bool = 
             kw[f"{name}_{i}"] = t.contiguous() if name in ("oh", "oh_t", "keep", "pages") else t
     outs = _wrapped[2](h=h.contiguous(), **kw, replica_groups=ranks, eps=float(eps), vec_outer=int(vec_outer),
                        debug=int(debug), nbuf_in=int(nbuf_in), nbuf_mlp=int(nbuf_mlp),
-                       heads=(int(heads[0]), int(heads[1])))
+                       heads=(int(heads[0]), int(heads[1])), rec_row0=int(rec_row0))
     return outs[0]
 
 
 def dn_layer_step(h, ln1_w, ln2_w, w_in, conv_w, a_log, dt_bias, norm_w, w_out, w_gate, w_up, w_down,
                   state_a, state_b, oh, keep, pages, ranks: tuple, eps: float, vec_outer: bool = False, debug: int = 0,
-                  nbuf_in: int = 12, nbuf_mlp: int = 20, heads: tuple | None = None):
+                  nbuf_in: int = 12, nbuf_mlp: int = 20, heads: tuple | None = None, rec_row0: int = -1):
     """One DeltaNet decoder layer of a decode step (dn_layers_step with one layer). Returns h2 [n, H]."""
     lay = dict(ln1_w=ln1_w, ln2_w=ln2_w, w_in=w_in, conv_w=conv_w, a_log=a_log, dt_bias=dt_bias, norm_w=norm_w,
                w_out=w_out, w_gate=w_gate, w_up=w_up, w_down=w_down, state_a=state_a, state_b=state_b, oh=oh,
                keep=keep, pages=pages)
-    return dn_layers_step(h, [lay], ranks, eps, vec_outer, debug, nbuf_in, nbuf_mlp, heads)
+    return dn_layers_step(h, [lay], ranks, eps, vec_outer, debug, nbuf_in, nbuf_mlp, heads, rec_row0)
