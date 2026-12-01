@@ -7639,6 +7639,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # the unscheduled gap (max_tokens pipelining) in a single comparison.
         if self.use_async_scheduling:
             # Skip on first iteration — no pending async output to materialize.
+            self._new_prefill_only_step = False
             if not self.async_execution_buffer:
                 self._batch_composition_changed = False
             else:
@@ -7702,6 +7703,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     elif self._skip_materialize_for_new_prefill(scheduler_output):
                         # Only new requests' prefills: their inputs are the prompts,
                         # none of the previous step's sampled tokens.
+                        self._new_prefill_only_step = True
                         self._batch_composition_changed = True
                         self._transition_bonus_tensor = None
                     else:
@@ -7861,7 +7863,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             swap_declined = (not reorder_usable) and input_ids is original_input_ids
             if swap_declined and not (
                 self.supports_mm_inputs and not self._is_decode()
-            ):
+            ) and not getattr(self, "_new_prefill_only_step", False):
+                # (A new-requests-only prefill step, see
+                # _skip_materialize_for_new_prefill, built its input_ids from the
+                # prompts: nothing stale to reconcile.)
                 # The swap rejected the buffered future (shape/dtype mismatch
                 # or no spec-decode match), so we need to use CPU-built
                 # input_ids. But those may be stale: the previous async step's
