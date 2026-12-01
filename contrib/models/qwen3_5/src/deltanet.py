@@ -53,6 +53,7 @@ from .flags import (
     DN_PREFILL_CHUNK,
     DN_SINGLE_SHOT,
     DN_BA_FUSED,
+    PREFILL_PROJ_RS,
     SEQUENCE_PARALLEL,
     nki_delta_rule_enabled,
     nki_delta_rule_variant,
@@ -1052,7 +1053,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         return q, k, v
 
     def _output(
-        self, core: torch.Tensor, z: torch.Tensor, num_tokens: int
+        self, core: torch.Tensor, z: torch.Tensor, num_tokens: int, project: bool = True
     ) -> torch.Tensor:
         """Per-head gated RMSNorm, then the row-parallel output projection.
 
@@ -1066,7 +1067,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         core = self.norm_weight * core.to(self.dtype)
         core = core * F.silu(z.reshape_as(core).float())
         core = core.to(self.dtype).reshape(num_tokens, self.value_dim)
-        return core @ self.out_proj_weight
+        return core @ self.out_proj_weight if project else core
 
     # ── Forward ──────────────────────────────────────────────────────────
 
@@ -1214,9 +1215,15 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self._write_states(page_idx, new_conv_state.unsqueeze(0), final_state)
 
         if normed is None:
-            output = self._output(core, z, num_tokens)
+            y = self._output(core, z, num_tokens, project=False)
         else:
-            output = normed.transpose(0, 1).reshape(num_tokens, self.value_dim) @ self.out_proj_weight
+            y = normed.transpose(0, 1).reshape(num_tokens, self.value_dim)
+        if self.world_size > 1 and SEQUENCE_PARALLEL and PREFILL_PROJ_RS:
+            from .kernels.proj_ar import proj_reduce_scatter, rs_fits
+
+            if rs_fits(num_tokens, self.value_dim, self.out_proj_weight.shape[1], self.world_size):
+                return proj_reduce_scatter(y.contiguous(), self.out_proj_weight, tuple(self.tp_group.ranks))
+        output = y @ self.out_proj_weight
         if self.world_size > 1:
             if SEQUENCE_PARALLEL:
                 output = self.tp_group.reduce_scatter(output, dim=0)

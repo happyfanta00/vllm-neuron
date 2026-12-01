@@ -115,6 +115,11 @@ DN_LAYER_KERNEL = os.environ.get("QWEN3_5_DN_LAYER_KERNEL", "0") == "1"
 # half and its state DMAs are one per request (Qwen3_5GatedDeltaNet.bind_state).
 DN_ALIGNED_STATE = os.environ.get("QWEN3_5_DN_ALIGNED_STATE", "0") == "1"
 
+# Prefill with sequence parallelism: the MLP's down_proj and the DeltaNet out_proj with their
+# reduce-scatter in one kernel (kernels/proj_ar.py), the reduce-scatter in token chunks that
+# overlap the matmul of the next chunk.
+PREFILL_PROJ_RS = os.environ.get("QWEN3_5_PREFILL_PROJ_RS", "0") == "1"
+
 # Chunk length of the prefill delta rule (a power of two dividing the bucket).
 DN_PREFILL_CHUNK = int(os.environ.get("QWEN3_5_DN_PREFILL_CHUNK", "64"))
 
@@ -162,6 +167,7 @@ __all__ = [
     "DN_FRONT_KERNEL",
     "DN_LAYER_KERNEL",
     "DN_ALIGNED_STATE",
+    "PREFILL_PROJ_RS",
     "DN_PREFILL_KERNEL",
     "SEQUENCE_PARALLEL",
     "nki_delta_rule_enabled",

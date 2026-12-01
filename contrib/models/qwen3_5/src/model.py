@@ -63,6 +63,7 @@ from .flags import (
     ATTN_DECODE_KERNEL,
     ATTN_PREFILL_KERNEL,
     ATTN_SINGLE_SHOT,
+    PREFILL_PROJ_RS,
     SEQUENCE_PARALLEL,
     SPLIT_Q_GATE,
     SPLIT_Q_GATE_PREFILL,
@@ -863,10 +864,16 @@ class Qwen3_5MLP(nn.Module):
         if is_prefill and self.world_size > 1 and SEQUENCE_PARALLEL:
             hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
 
-        out = (
-            F.silu(hidden_states @ self.gate_proj_weight)
-            * (hidden_states @ self.up_proj_weight)
-        ) @ self.down_proj_weight
+        act = F.silu(hidden_states @ self.gate_proj_weight) * (
+            hidden_states @ self.up_proj_weight
+        )
+        if is_prefill and self.world_size > 1 and SEQUENCE_PARALLEL and PREFILL_PROJ_RS:
+            from .kernels.proj_ar import proj_reduce_scatter, rs_fits
+
+            T, I = act.shape
+            if rs_fits(T, I, self.down_proj_weight.shape[1], self.world_size):
+                return proj_reduce_scatter(act, self.down_proj_weight, tuple(self.tp_group.ranks))
+        out = act @ self.down_proj_weight
 
         if self.world_size > 1:
             if is_prefill and SEQUENCE_PARALLEL:
