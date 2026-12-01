@@ -64,15 +64,33 @@ _POOL_COLS = 1280  # widest weight tile (out_proj / down groups)
 
 
 class _WeightStream:
-    """Projections whose weight tiles stream through one rotating SBUF pool (see _W)."""
+    """Projections whose weight tiles stream through SBUF buffers on the sync queue (see _W).
 
-    def __init__(self, nbuf: int):
-        self.pool = [nl.ndarray((_R, _POOL_COLS), dtype=bf16, buffer=nl.sbuf, name=f"wpool{i}") for i in range(nbuf)]
-        self.i = 0
+    A pool's buffers rotate, so a load into a reused buffer waits until the PE has read the
+    tile before it; the compiler tracks that with a coarse PE progress semaphore, which in
+    this kernel only advances after the whole mixer chain. So each stage gets its own
+    buffers: ``proj`` takes the pool it is given, and ``pool(n)`` with ``fresh=True`` gives
+    buffers that are never reused (their loads depend on nothing, so they prefetch freely).
+    """
 
-    def proj(self, out_sb, xT, w, c0, Nc):
+    def __init__(self, tag: str):
+        self.tag = tag
+        self.n = 0
+
+    def pool(self, n: int):
+        bufs = [nl.ndarray((_R, _POOL_COLS), dtype=bf16, buffer=nl.sbuf, name=f"{self.tag}{self.n + i}") for i in range(n)]
+        self.n += n
+        return [bufs, 0]
+
+    @staticmethod
+    def tiles_of(KT: int, Nc: int) -> int:
+        ng = (Nc + _POOL_COLS - 1) // _POOL_COLS
+        return KT * ng
+
+    def proj(self, out_sb, xT, w, c0, Nc, pool):
         """out_sb[n, Nc] (bf16) = x @ w[:, c0:c0 + Nc]; even column groups of at most 1280."""
         _, KT, n = xT.shape
+        bufs = pool[0]
         ng = (Nc + _POOL_COLS - 1) // _POOL_COLS
         gw = ((Nc + ng - 1) // ng + _R - 1) // _R * _R
         for g0 in range(0, Nc, gw):
@@ -81,8 +99,8 @@ class _WeightStream:
             nb = (width + 511) // 512
             ps = [nl.ndarray((n, 512), dtype=f32, buffer=nl.psum) for _ in range(nb)]
             for kt in range(KT):
-                wt = self.pool[self.i % len(self.pool)]
-                self.i += 1
+                wt = bufs[pool[1] % len(bufs)]
+                pool[1] += 1
                 nisa.dma_copy(dst=wt[0:_R, 0:width], src=w[kt * _R:(kt + 1) * _R, c0 + g0:c0 + g1], **_W)
                 for b in range(nb):
                     a, e = b * 512, min(width, (b + 1) * 512)
@@ -139,7 +157,7 @@ def _swap_halves(half_sb, c, W, n, tag, dtype):
 @nki.jit
 def _dn_layer_kernel(
     h, ln1_w, ln2_w, w_in, conv_w, a_log, dt_bias, norm_w, w_out, w_gate, w_up, w_down,
-    state_a, state_b, oh, oh_t, keep, replica_groups: tuple, eps: float, vec_outer: int, debug: int = 0, nbuf: int = 40,
+    state_a, state_b, oh, oh_t, keep, replica_groups: tuple, eps: float, vec_outer: int, debug: int = 0, nbuf_in: int = 12, nbuf_mlp: int = 20,
 ):
     """See the module docstring.
 
@@ -199,8 +217,11 @@ def _dn_layer_kernel(
     _rmsnorm(xn, h_sb, ln1, n, H, eps)
     xT = _transpose_rows(xn, n, H)
     proj = nl.ndarray((n, _BLOCK), dtype=bf16, buffer=nl.sbuf)
-    ws = _WeightStream(nbuf)
-    ws.proj(proj, xT, w_in, c * _BLOCK, _BLOCK)
+    ws = _WeightStream("w")
+    in_pool = ws.pool(nbuf_in)
+    out_pool = ws.pool(_WeightStream.tiles_of(VD // _R, Hc))  # one buffer per out_proj tile: no reuse
+    mlp_pool = ws.pool(nbuf_mlp)
+    ws.proj(proj, xT, w_in, c * _BLOCK, _BLOCK, in_pool)
 
     # ======================= conv window of each page / request =======================
     win = nl.ndarray((npg, _TAPS * _CH), dtype=f32, buffer=nl.sbuf)
@@ -424,7 +445,7 @@ def _dn_layer_kernel(
     y_full = _swap_halves(y_half, c, F, n, "y", bf16)
     yT = _transpose_rows(y_full, n, VD)
     o_part = nl.ndarray((n, Hc), dtype=bf16, buffer=nl.sbuf)
-    ws.proj(o_part, yT, w_out, c * Hc, Hc)
+    ws.proj(o_part, yT, w_out, c * Hc, Hc, out_pool)
     mix = _all_reduce_cols(o_part, c, Hc, n, H, rg, "mix", bf16)
     h1 = nl.ndarray((n, H), dtype=bf16, buffer=nl.sbuf)
     nisa.tensor_tensor(dst=h1, data1=h_sb, data2=mix, op=nl.add)
@@ -441,9 +462,9 @@ def _dn_layer_kernel(
     _rmsnorm(x2, h1, ln2, n, H, eps)
     x2T = _transpose_rows(x2, n, H)
     gate = nl.ndarray((n, Ic), dtype=bf16, buffer=nl.sbuf)
-    ws.proj(gate, x2T, w_gate, c * Ic, Ic)
+    ws.proj(gate, x2T, w_gate, c * Ic, Ic, mlp_pool)
     up = nl.ndarray((n, Ic), dtype=bf16, buffer=nl.sbuf)
-    ws.proj(up, x2T, w_up, c * Ic, Ic)
+    ws.proj(up, x2T, w_up, c * Ic, Ic, mlp_pool)
     sg = nl.ndarray((n, Ic), dtype=bf16, buffer=nl.sbuf)
     nisa.activation(dst=sg, op=nl.silu, data=gate)
     m_half = nl.ndarray((n, Ic), dtype=bf16, buffer=nl.sbuf)
@@ -451,7 +472,7 @@ def _dn_layer_kernel(
     m_full = _swap_halves(m_half, c, Ic, n, "m", bf16)
     mT = _transpose_rows(m_full, n, I)
     d_part = nl.ndarray((n, Hc), dtype=bf16, buffer=nl.sbuf)
-    ws.proj(d_part, mT, w_down, c * Hc, Hc)
+    ws.proj(d_part, mT, w_down, c * Hc, Hc, mlp_pool)
     mlp = _all_reduce_cols(d_part, c, Hc, n, H, rg, "mlp", bf16)
     h2 = nl.ndarray((n, Hc), dtype=bf16, buffer=nl.sbuf)
     nisa.tensor_tensor(dst=h2, data1=h1[0:n, c * Hc:(c + 1) * Hc], data2=mlp[0:n, c * Hc:(c + 1) * Hc], op=nl.add)
@@ -463,12 +484,12 @@ _wrapped = wrap_nki(_dn_layer_kernel)
 
 
 def dn_layer_step(h, ln1_w, ln2_w, w_in, conv_w, a_log, dt_bias, norm_w, w_out, w_gate, w_up, w_down,
-                  state_a, state_b, oh, keep, ranks: tuple, eps: float, vec_outer: bool = False, debug: int = 0, nbuf: int = 40):
+                  state_a, state_b, oh, keep, ranks: tuple, eps: float, vec_outer: bool = False, debug: int = 0, nbuf_in: int = 12, nbuf_mlp: int = 20):
     """Run one DeltaNet decoder layer of a decode step (see the module docstring). Returns h2 [n, H]."""
     out, _, _ = _wrapped[2](
         h=h.contiguous(), ln1_w=ln1_w, ln2_w=ln2_w, w_in=w_in, conv_w=conv_w, a_log=a_log, dt_bias=dt_bias,
         norm_w=norm_w, w_out=w_out, w_gate=w_gate, w_up=w_up, w_down=w_down, state_a=state_a, state_b=state_b,
         oh=oh.contiguous(), oh_t=oh.t().contiguous(), keep=keep.contiguous(), replica_groups=ranks,
-        eps=float(eps), vec_outer=int(vec_outer), debug=int(debug), nbuf=int(nbuf),
+        eps=float(eps), vec_outer=int(vec_outer), debug=int(debug), nbuf_in=int(nbuf_in), nbuf_mlp=int(nbuf_mlp),
     )
     return out
