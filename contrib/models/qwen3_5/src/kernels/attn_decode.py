@@ -29,10 +29,10 @@ _NEG = -3.0e38
 import os as _os
 
 # Experiment (QWEN3_5_ATTN_COPY_ENG=split): the PSUM -> SBUF copies of the K and P transposes
-# alternate between the GpSimd and Scalar engines instead of the compiler's choice (mostly the
+# alternate between the Vector and Scalar engines instead of the compiler's choice (mostly the
 # vector engine, which this kernel saturates at batch 16). Same values.
 _SPLIT = _os.environ.get("QWEN3_5_ATTN_COPY_ENG") == "split"
-_ENGS = [nisa.engine.gpsimd, nisa.engine.scalar]
+_ENGS = [nisa.engine.vector, nisa.engine.scalar]  # GpSimd cannot read PSUM
 _ci = [0]
 
 
