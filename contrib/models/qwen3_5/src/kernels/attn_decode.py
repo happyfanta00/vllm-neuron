@@ -32,7 +32,10 @@ import os as _os
 # alternate between the Vector and Scalar engines instead of the compiler's choice (mostly the
 # vector engine, which this kernel saturates at batch 16). Same values.
 _SPLIT = _os.environ.get("QWEN3_5_ATTN_COPY_ENG") == "split"
-_ENGS = [nisa.engine.vector, nisa.engine.scalar]  # GpSimd cannot read PSUM
+_ENGS = [nisa.engine.vector, nisa.engine.scalar]
+# Experiment (QWEN3_5_ATTN_PAGE_Q): queues of the page DMAs. Default: round-robin over the GpSimd
+# (software DGE), Sync and Scalar queues; "hw": Sync and Scalar only; "sync": Sync only.
+_PAGE_Q = _os.environ.get("QWEN3_5_ATTN_PAGE_Q", "")  # GpSimd cannot read PSUM
 _ci = [0]
 
 
@@ -107,6 +110,10 @@ def _attn_decode_kernel(
 
         def nxt():
             qi[0] += 1
+            if _PAGE_Q == "hw":  # the two hardware DGE queues only (Sync, Scalar)
+                return dict(dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync if qi[0] % 2 else nisa.engine.scalar)
+            if _PAGE_Q == "sync":
+                return dict(dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
             m = qi[0] % 3
             if m == 0:
                 return dict(dge_mode=nisa.dge_mode.swdge)
