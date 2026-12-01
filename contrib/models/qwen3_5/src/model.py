@@ -113,6 +113,33 @@ def _can_run_kernel(x: torch.Tensor) -> bool:
     return can_run_kernel(x)
 
 
+def _padded_head_loader(start: int, count: int, width: int, per_rank: int, rows_dim: bool):
+    """Loader of a rank's query heads with all-zero padding heads (Qwen3_5Attention.padded_heads).
+
+    Heads ``start .. start + count - 1`` of the checkpoint tensor, ``width`` values each, then
+    zeros up to ``per_rank`` heads. q_proj (``rows_dim=False``): checkpoint [heads * width,
+    hidden] -> parameter [hidden, per_rank * width]. o_proj (``rows_dim=True``): checkpoint
+    [hidden, heads * width] -> parameter [per_rank * width, hidden].
+    """
+    from vllm_neuron.utils.weight_loader import SafetensorsWeightLoader
+
+    def transform(slices, rank):
+        sl = slices[0]
+        if rows_dim:
+            hidden = sl.get_shape()[0]
+            out = torch.zeros(per_rank * width, hidden, dtype=sl[0:1, 0:1].dtype)
+            if count:
+                out[: count * width] = sl[:, start * width : (start + count) * width].T
+        else:
+            hidden = sl.get_shape()[1]
+            out = torch.zeros(hidden, per_rank * width, dtype=sl[0:1, 0:1].dtype)
+            if count:
+                out[:, : count * width] = sl[start * width : (start + count) * width, :].T
+        return out
+
+    return SafetensorsWeightLoader(transform=transform)
+
+
 class Qwen3_5RMSNorm(nn.Module):
     """RMSNorm with a zero-centred weight: ``normalise(x) * (1 + weight)``.
 
@@ -247,11 +274,26 @@ class Qwen3_5Attention(nn.Module):
 
         num_heads = config.num_attention_heads
         num_kv_heads = config.num_key_value_heads
+        # Padded query heads: when the world is a multiple of the KV head count but does not
+        # divide the query heads (27B at TP16: 24 query heads, 4 KV heads), each KV group's
+        # query heads are padded to a multiple of its ranks with all-zero heads. A rank then
+        # holds ``ceil(group / ranks_per_kv)`` heads of one KV group; the real ones load from
+        # the checkpoint, the padding is zero in q_proj and in o_proj (so it adds nothing).
+        self.padded_heads = False
         if max(num_heads, self.world_size) % min(num_heads, self.world_size):
-            raise ValueError(
-                f"num_attention_heads={num_heads} and tp_size={self.world_size} "
-                f"must divide one another; neither sharding nor replication applies"
-            )
+            if self.world_size % num_kv_heads or num_heads % num_kv_heads:
+                raise ValueError(
+                    f"num_attention_heads={num_heads} and tp_size={self.world_size} "
+                    f"must divide one another; neither sharding nor replication applies"
+                )
+            ranks_per_kv = self.world_size // num_kv_heads
+            group = num_heads // num_kv_heads
+            per_rank = -(-group // ranks_per_kv)
+            self.padded_heads = True
+            j = self.rank % ranks_per_kv
+            self.real_head_start = (self.rank // ranks_per_kv) * group + j * per_rank
+            self.real_head_count = max(0, min(per_rank, group - j * per_rank))
+            num_heads = per_rank * self.world_size  # the padded count
         # Once the world is wider than the head count, whole query heads are
         # *replicated*: ``world_size // num_heads`` ranks each recompute the same
         # head, and the split moves into ``o_proj``, which is row-parallel over
@@ -310,6 +352,9 @@ class Qwen3_5Attention(nn.Module):
             num_shards=self.world_size // self.q_replicas,
             is_storage_transposed=True,
         )
+        if self.padded_heads:
+            q_loader = _padded_head_loader(self.real_head_start, self.real_head_count, 2 * self.head_dim,
+                                           self.num_heads_per_rank, rows_dim=False)
         set_weight_loader(
             self.q_proj_weight,
             q_loader
@@ -332,7 +377,10 @@ class Qwen3_5Attention(nn.Module):
         # different ``o_size`` window of that head's rows, matching ``o_offset``.
         set_weight_loader(
             self.o_proj_weight,
-            sharding_weight_loader(
+            _padded_head_loader(self.real_head_start, self.real_head_count, self.head_dim,
+                                self.num_heads_per_rank, rows_dim=True)
+            if self.padded_heads
+            else sharding_weight_loader(
                 shard_dim=0,
                 shard_size=self.o_size,
                 num_shards=self.world_size,

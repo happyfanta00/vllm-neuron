@@ -97,8 +97,9 @@ def _deltanet_decode_kernel(
     n = eg.shape[0]
     H = eg.shape[1]
     crow = conv_new.shape[1]
-    Hc = H // n_prgs
-    h0 = prg_id * Hc
+    # value heads of this core: an uneven split when H is odd (TP16 of 27B: 3 heads, 2 + 1)
+    Hc = H // n_prgs + (1 if prg_id < H % n_prgs else 0)
+    h0 = prg_id * (H // n_prgs) + min(prg_id, H % n_prgs)
     nbh = n * Hc
     F = Hc * _R  # floats per page in a row tensor, this core's heads
 

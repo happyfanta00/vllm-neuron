@@ -71,8 +71,9 @@ def _dn_prefill_kernel(
     _, n_prgs, prg_id = get_verified_program_sharding_info("dn_prefill", (0, 1), 2)
     H, T, D = q.shape
     NC = T // _C
-    Hc = H // n_prgs
-    h0 = prg_id * Hc
+    # value heads of this core: an uneven split when H is odd (TP16 of 27B: 3 heads, 2 + 1)
+    Hc = H // n_prgs + (1 if prg_id < H % n_prgs else 0)
+    h0 = prg_id * (H // n_prgs) + min(prg_id, H % n_prgs)
     nrounds = masks.shape[0]
 
     # bf16 output: the reference's _output casts the gated result to the model dtype
