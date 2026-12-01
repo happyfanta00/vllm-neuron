@@ -52,21 +52,43 @@ def relax_head_divisibility() -> None:
         return
     original_verify = ModelConfig.verify_with_parallel_config
 
+    def padded_heads(arch, tp):
+        """The padded query head count of Qwen3_5Attention.padded_heads, or None.
+
+        When tp does not divide the query heads but is a multiple of the KV heads (27B at
+        TP16: 24 query, 4 KV heads), each KV group's query heads are padded to a multiple of
+        its tp / kv ranks: 24 -> 32 at TP16.
+        """
+        heads = arch.total_num_attention_heads
+        kv = getattr(arch, "total_num_kv_heads", None) or 0
+        if not heads or not kv or heads % tp == 0 or tp % kv or heads % kv:
+            return None
+        per_rank = -(-(heads // kv) // (tp // kv))
+        return per_rank * tp
+
     def verify(self, parallel_config):
         arch = self.model_arch_config
         heads, tp = arch.total_num_attention_heads, parallel_config.tensor_parallel_size
+        present = None
         if heads and tp > heads and tp % heads == 0:
+            present = tp
+        elif heads and padded_heads(arch, tp):
+            present = padded_heads(arch, tp)
+        if present is not None:
             # Present a count the check accepts, for the duration of the check.
             try:
-                arch.total_num_attention_heads = tp
+                arch.total_num_attention_heads = present
                 return original_verify(self, parallel_config)
             finally:
                 arch.total_num_attention_heads = heads
         return original_verify(self, parallel_config)
 
     def get_num_attention_heads(self, parallel_config):
-        heads = self.model_arch_config.total_num_attention_heads
-        return max(1, heads // parallel_config.tensor_parallel_size)
+        arch = self.model_arch_config
+        tp = parallel_config.tensor_parallel_size
+        padded = padded_heads(arch, tp)
+        heads = padded if padded else arch.total_num_attention_heads
+        return max(1, heads // tp)
 
     ModelConfig.verify_with_parallel_config = verify
     ModelConfig.get_num_attention_heads = get_num_attention_heads
