@@ -65,6 +65,7 @@ from .flags import (
     SEQUENCE_PARALLEL,
     SPLIT_Q_GATE,
     SPLIT_Q_GATE_PREFILL,
+    DN_FRONT_KERNEL,
     DN_QKVZ_FUSED,
     DECODE_BACKEND_OPTS,
 )
@@ -1384,7 +1385,7 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
         for layer in self.language_model.layers:
             if not layer.is_linear_attention:
                 layer.self_attn.build_decode_weights()
-            elif DN_QKVZ_FUSED:
+            elif DN_QKVZ_FUSED or DN_FRONT_KERNEL:
                 layer.linear_attn.build_decode_weights()
 
 

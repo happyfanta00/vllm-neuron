@@ -99,6 +99,11 @@ DN_DECODE_VEC_OUTER = os.environ.get("QWEN3_5_DN_DECODE_VEC_OUTER", "0") == "1"
 # DeltaNet + MLP kernel: checks that an in-kernel collective works at TP4 / LNC2.
 DN_DECODE_AR_KERNEL = os.environ.get("QWEN3_5_DN_DECODE_AR_KERNEL", "0") == "1"
 
+# DeltaNet decode front end (projection, conv, gates, L2 norms, page maps) in one NKI
+# kernel (kernels/dn_front.py) ahead of the recurrence kernel. Fused-kernel step 3a.
+# Builds a per-core head-aligned input projection copy in place of the [qkv | z] copy.
+DN_FRONT_KERNEL = os.environ.get("QWEN3_5_DN_FRONT_KERNEL", "0") == "1"
+
 # Chunk length of the prefill delta rule (a power of two dividing the bucket).
 DN_PREFILL_CHUNK = int(os.environ.get("QWEN3_5_DN_PREFILL_CHUNK", "64"))
 
@@ -143,6 +148,7 @@ __all__ = [
     "DN_PREFILL_CHUNK",
     "DN_DECODE_VEC_OUTER",
     "DN_DECODE_AR_KERNEL",
+    "DN_FRONT_KERNEL",
     "DN_PREFILL_KERNEL",
     "SEQUENCE_PARALLEL",
     "nki_delta_rule_enabled",

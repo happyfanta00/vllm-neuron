@@ -44,6 +44,7 @@ from vllm_neuron.utils.weight_loader import (
 from .config import Qwen3_5TextConfig
 from .flags import (
     DN_DECODE_AR_KERNEL,
+    DN_FRONT_KERNEL,
     DN_DECODE_KERNEL,
     DN_DECODE_VEC_OUTER,
     DN_PREFILL_KERNEL,
@@ -662,6 +663,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.A_log = nn.Parameter(torch.empty(self.num_v_heads, dtype=torch.float32))
         self.norm_weight = nn.Parameter(torch.empty(self.head_v_dim, dtype=self.dtype))
         self.qkvz_dec_weight: nn.Parameter | None = None
+        # DN_FRONT_KERNEL: per-core head-aligned copies (kernels/dn_front.build_front_weights)
+        self.front_w_in: nn.Parameter | None = None
+        self.front_conv_w: nn.Parameter | None = None
         self.out_proj_weight = nn.Parameter(
             torch.empty(self.value_dim, self.hidden_size, dtype=self.dtype)
         )
@@ -883,6 +887,15 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         own width the fused matmul compiles to a much slower schedule.
         """
         a, b = self.in_proj_qkv_weight.detach(), self.in_proj_z_weight.detach()
+        if DN_FRONT_KERNEL and self._front_shapes_ok():
+            from .kernels.dn_front import build_front_weights
+
+            w_in, conv_w = build_front_weights(
+                a.cpu(), b.cpu(), self.in_proj_ba_weight.detach().cpu(), self.conv1d_weight.detach().cpu()
+            )
+            self.front_w_in = nn.Parameter(w_in.to(a.device), requires_grad=False)
+            self.front_conv_w = nn.Parameter(conv_w.to(a.device), requires_grad=False)
+            return
         parts = [a.cpu(), b.cpu()]
         if DN_BA_FUSED:
             c = self.in_proj_ba_weight.detach().cpu()
@@ -1194,6 +1207,54 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 self.tp_group.all_reduce(output)
         return output.contiguous()
 
+    def _front_shapes_ok(self) -> bool:
+        """The shapes kernels/dn_front.py is written for: TP=4 of Qwen3.5-27B, LNC=2."""
+        return (
+            self.world_size == 4
+            and self.num_k_heads == 4
+            and self.num_v_heads == 12
+            and self.head_k_dim == 128
+            and self.head_v_dim == 128
+            and self.conv_kernel_size == 4
+            and self.conv_dim == 2560
+        )
+
+    def _forward_decode_front(self, hidden_states, state_idx, live, num_reqs):
+        """``_forward_decode_kernel`` with everything before the recurrence in kernels/dn_front.py."""
+        from .kernels.deltanet_decode import deltanet_decode_step
+        from .kernels.dn_front import dn_front_step
+
+        n = num_reqs
+        R = self.state_a.shape[-1]
+        npg = self.state_a.shape[0] - 1
+        H = self.num_v_heads
+        page_ids = torch.arange(1, npg + 1, device=state_idx.device, dtype=state_idx.dtype)
+        oh = ((page_ids.view(npg, 1) == state_idx.view(1, n)) & live.view(1, n)).to(torch.float32)
+        keep = (1.0 - oh.sum(dim=1)).view(npg, 1)
+        q, k, v, beta_v, eg, conv_new, z = dn_front_step(
+            hidden_states.to(self.dtype),
+            self.front_w_in,
+            self.front_conv_w,
+            self.A_log.view(1, H),
+            self.dt_bias.view(1, H),
+            self.state_a,
+            oh,
+            keep,
+        )
+        core = deltanet_decode_step(
+            self.state_a, self.state_b, q, k, v, beta_v, eg, conv_new, vec_outer=DN_DECODE_VEC_OUTER
+        )  # [npg, H, R]
+        core = (oh.t().unsqueeze(-1) * core.reshape(1, npg, -1)).sum(dim=1).reshape(n, H, R)
+        output = self._output(core, z, n)
+        if self.world_size > 1:
+            if DN_DECODE_AR_KERNEL:
+                from .kernels.fused_ar import kernel_all_reduce
+
+                output = kernel_all_reduce(output, tuple(self.tp_group.ranks))
+            else:
+                self.tp_group.all_reduce(output)
+        return output
+
     def _use_decode_kernel(self, x: torch.Tensor) -> bool:
         from vllm_neuron.utils.neuron_utils import can_run_kernel
 
@@ -1295,6 +1356,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 f"stepped once per draft token."
             )
 
+        if self.front_w_in is not None and self._use_decode_kernel(hidden_states):
+            state_idx, live = self.state_indices(metadata, num_reqs)
+            return self._forward_decode_front(hidden_states, state_idx, live, num_reqs)
         qkv, z, beta, g = self._project(hidden_states, decode=True)
         state_idx, live = self.state_indices(metadata, num_reqs)
         if self._use_decode_kernel(qkv):
