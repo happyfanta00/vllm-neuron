@@ -41,7 +41,8 @@ from .deltanet_decode import _head_runs
 from .dn_front import (
     _R,
     _TAPS,
-    _conv_segments,
+    conv_segments,
+    core_heads,
     geometry,
     _map_rows,
     _transpose_rows,
@@ -102,6 +103,7 @@ class _WeightStream:
     def proj(self, out_sb, xT, w, c0, Nc, pool):
         """out_sb[n, Nc] (bf16) = x @ w[:, c0:c0 + Nc]; even column groups of at most 1280."""
         _, KT, n = xT.shape
+        K = w.shape[0]  # the last K tile is partial when K is not a multiple of 128 (TP16 MLP: 1088)
         bufs = pool[0]
         ng = (Nc + _POOL_COLS - 1) // _POOL_COLS
         gw = ((Nc + ng - 1) // ng + _R - 1) // _R * _R
@@ -111,13 +113,14 @@ class _WeightStream:
             nb = (width + 511) // 512
             ps = [nl.ndarray((n, 512), dtype=f32, buffer=nl.psum) for _ in range(nb)]
             for kt in range(KT):
+                kp = min(_R, K - kt * _R)
                 wt = bufs[pool[1] % len(bufs)]
                 pool[1] += 1
-                nisa.dma_copy(dst=wt[0:_R, 0:width], src=w[kt * _R:(kt + 1) * _R, c0 + g0:c0 + g1], **_W)
+                nisa.dma_copy(dst=wt[0:kp, 0:width], src=w[kt * _R:kt * _R + kp, c0 + g0:c0 + g1], **_W)
                 for b in range(nb):
                     a, e = b * 512, min(width, (b + 1) * 512)
-                    nisa.nc_matmul(dst=ps[b][0:n, 0:e - a], stationary=xT[0:_R, kt, 0:n],
-                                   moving=wt[0:_R, a:e], accumulate=(kt > 0))
+                    nisa.nc_matmul(dst=ps[b][0:n, 0:e - a], stationary=xT[0:kp, kt, 0:n],
+                                   moving=wt[0:kp, a:e], accumulate=(kt > 0))
             for b in range(nb):
                 a, e = b * 512, min(width, (b + 1) * 512)
                 nisa.tensor_copy(dst=out_sb[0:n, g0 + a:g0 + e], src=ps[b][0:n, 0:e - a], engine=_VE)
@@ -210,6 +213,7 @@ def _swap_halves(half_sb, c, W, n, tag, dtype):
 def _layer_body(
     c, n_prgs, h_sb, ln1_w, ln2_w, w_in, conv_w, a_log, dt_bias, norm_w, w_out, w_gate, w_up, w_down,
     state_a, state_b, oh, oh_t, keep, pages, rg, eps, vec_outer, ws, in_pool, out_pool, mlp_pool, tag, debug=0,
+    heads=None,
 ):
     """One decoder layer on the rows ``h_sb`` [n, H] bf16 @ SBUF; returns the next rows [n, H] @ SBUF.
 
@@ -220,20 +224,23 @@ def _layer_body(
     n, H = h_sb.shape
     npg = oh.shape[0]
     P, rows, _ = state_a.shape
-    # per-core geometry from the shapes (dn_front.geometry): TP=4 2 key / 6 value heads per core
-    _VH = a_log.shape[1] // n_prgs
-    _CH = conv_w.shape[1] // n_prgs
-    _KH = (_CH // _R - _VH) // 2
+    # this core's heads (dn_front.core_heads): TP=4 2 key / 6 value heads per core; TP=16 the
+    # rank's one key head shared and 2 + 1 value heads
+    KHr, VHr = heads
+    _KH, _k0, _VH, h0 = core_heads(KHr, VHr, c, n_prgs)
     _geo = geometry(_KH, _VH)
-    _Z0, _B0, _A0, _BLOCK = _geo["Z0"], _geo["B0"], _geo["A0"], w_in.shape[1] // n_prgs
-    HV = n_prgs * _VH
-    conv_dim = n_prgs * _CH
+    _CH, _Z0, _B0, _A0 = _geo["CH"], _geo["Z0"], _geo["B0"], _geo["A0"]
+    _CHS = conv_w.shape[1] // n_prgs  # the stride of a core's conv taps (the widest core's CH)
+    _BLOCK = w_in.shape[1] // n_prgs
+    _segs = conv_segments(KHr, _KH, _k0, _VH, h0)
+    shared_k = KHr < n_prgs  # every core reads the shared key heads; core 0 writes their window
+    HV = VHr
+    conv_dim = (2 * KHr + VHr) * _R
     crow = _TAPS * conv_dim // _R
     I = w_gate.shape[1]
     Ic = I // n_prgs
     Hc = H // n_prgs
-    VD = HV * _R  # value_dim 1536
-    h0 = c * _VH
+    VD = HV * _R  # value_dim
 
     # ======================= recurrent state of every request (early) =======================
     # The recurrence (kernels/gdr_paged.py) addresses each request's page through a register.
@@ -250,11 +257,11 @@ def _layer_body(
     keep_sb = nl.ndarray((npg, 1), dtype=f32, buffer=nl.sbuf)
     nisa.dma_copy(dst=keep_sb, src=keep, **_X)
     cw_bf = nl.ndarray((n, 4, _CH), dtype=bf16, buffer=nl.sbuf)
-    nisa.dma_copy(dst=cw_bf, src=conv_w.ap(pattern=[[0, n], [conv_dim, 4], [1, _CH]], offset=c * _CH), **_X)
+    nisa.dma_copy(dst=cw_bf, src=conv_w.ap(pattern=[[0, n], [conv_w.shape[1], 4], [1, _CH]], offset=c * _CHS), **_X)
     alog_sb = nl.ndarray((n, _VH), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=alog_sb, src=a_log.ap(pattern=[[0, n], [1, _VH]], offset=c * _VH), **_X)
+    nisa.dma_copy(dst=alog_sb, src=a_log.ap(pattern=[[0, n], [1, _VH]], offset=h0), **_X)
     dtb_sb = nl.ndarray((n, _VH), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=dtb_sb, src=dt_bias.ap(pattern=[[0, n], [1, _VH]], offset=c * _VH), **_X)
+    nisa.dma_copy(dst=dtb_sb, src=dt_bias.ap(pattern=[[0, n], [1, _VH]], offset=h0), **_X)
     nw = nl.ndarray((n, _R), dtype=bf16, buffer=nl.sbuf)
     nisa.dma_copy(dst=nw, src=norm_w.ap(pattern=[[0, n], [1, _R]], offset=0), **_X)
 
@@ -266,7 +273,7 @@ def _layer_body(
     # ======================= conv window of each page / request =======================
     win = nl.ndarray((npg, _TAPS * _CH), dtype=f32, buffer=nl.sbuf)
     for t in range(_TAPS):
-        for col, row0, nr in _conv_segments(c, _KH, _VH, n_prgs):
+        for col, row0, nr in _segs:
             nisa.dma_copy(
                 dst=win[0:npg, t * _CH + col:t * _CH + col + nr * _R],
                 src=state_a.ap(pattern=[[rows * _R, npg], [1, nr * _R]],
@@ -302,7 +309,7 @@ def _layer_body(
     nisa.tensor_scalar(dst=kept, data=win, op0=nl.multiply, operand0=keep_sb, engine=_VE)
     nisa.tensor_tensor(dst=newp, data1=newp, data2=kept, op=nl.add)
     for t in range(_TAPS):
-        for col, row0, nr in _conv_segments(c, _KH, _VH, n_prgs):
+        for col, row0, nr in (_segs if not (shared_k and c > 0) else _segs[2:]):
             r0 = t * conv_dim // _R + row0
             nisa.dma_copy(
                 dst=state_a.ap(pattern=[[rows * _R, npg], [1, nr * _R]], offset=(rows + r0) * _R),
@@ -392,7 +399,7 @@ def _layer_body(
     # ======================= out_proj + all-reduce + residual =======================
     # the two cores' y^T halves -> the out_proj input [128, 12, n] (no transposes)
     ybuf = nl.ndarray((_R, HV, n), dtype=bf16, buffer=nl.shared_hbm, name=f"{tag}_y_swap")
-    nisa.dma_copy(dst=ybuf[0:_R, c * _VH:(c + 1) * _VH, 0:n], src=yT_half, **_X)
+    nisa.dma_copy(dst=ybuf[0:_R, h0:h0 + _VH, 0:n], src=yT_half, **_X)
     nisa.core_barrier(data=ybuf, cores=(0, 1))
     yT = nl.ndarray((_R, HV, n), dtype=bf16, buffer=nl.sbuf)
     nisa.dma_copy(dst=yT, src=ybuf, **_X)
@@ -411,6 +418,10 @@ def _layer_body(
 
     if debug == 1:  # h1, the residual after the mixer
         return h1
+    # the residual of the MLP block in its own named buffer (a TP16 run lost the plain tile to
+    # a reuse of its SBUF during the MLP)
+    h1_keep = nl.ndarray((n, H), dtype=bf16, buffer=nl.sbuf, name=f"{tag}_h1")
+    nisa.tensor_copy(dst=h1_keep, src=h1, engine=_VE)
 
     # ======================= MLP =======================
     x2T = _rmsnorm_T(h1, ln2_w, n, H, eps)
@@ -427,8 +438,14 @@ def _layer_body(
     d_part = nl.ndarray((n, Hc), dtype=bf16, buffer=nl.sbuf)
     ws.proj(d_part, mT, w_down, c * Hc, Hc, mlp_pool)
     mlp = _all_reduce_cols(d_part, c, Hc, n, H, rg, f"{tag}_mlp", bf16)
+    if debug == 4:  # the MLP output (all-reduced, before the residual)
+        return mlp
+    if debug == 5:  # h1 itself, after the MLP
+        return h1
+    if debug == 6:  # its copy, after the MLP
+        return h1_keep
     h2 = nl.ndarray((n, H), dtype=bf16, buffer=nl.sbuf)
-    nisa.tensor_tensor(dst=h2, data1=h1, data2=mlp, op=nl.add)
+    nisa.tensor_tensor(dst=h2, data1=h1_keep, data2=mlp, op=nl.add)
     return h2
 
 
@@ -446,6 +463,7 @@ def _dn_layers_kernel(
     ln1_w_1=None, ln2_w_1=None, w_in_1=None, conv_w_1=None, a_log_1=None, dt_bias_1=None, norm_w_1=None, w_out_1=None, w_gate_1=None, w_up_1=None, w_down_1=None, state_a_1=None, state_b_1=None, oh_1=None, oh_t_1=None, keep_1=None, pages_1=None,
     ln1_w_2=None, ln2_w_2=None, w_in_2=None, conv_w_2=None, a_log_2=None, dt_bias_2=None, norm_w_2=None, w_out_2=None, w_gate_2=None, w_up_2=None, w_down_2=None, state_a_2=None, state_b_2=None, oh_2=None, oh_t_2=None, keep_2=None, pages_2=None,
     replica_groups: tuple = (), eps: float = 1e-6, vec_outer: int = 0, debug: int = 0, nbuf_in: int = 12, nbuf_mlp: int = 20,
+    heads: tuple = (4, 12),
 ):
     """Up to three consecutive DeltaNet decoder layers of a decode step (see the module docstring).
 
@@ -483,7 +501,7 @@ def _dn_layers_kernel(
     nisa.dma_copy(dst=h_sb, src=h, **_X)
     for li, t in enumerate(layers):
         h_sb = _layer_body(c, n_prgs, h_sb, *t, rg, eps, vec_outer, ws, in_pool, out_pool, mlp_pool, f"L{li}",
-                           debug=debug)
+                           debug=debug, heads=tuple(heads))
     out = nl.ndarray((n, H), dtype=h.dtype, buffer=nl.shared_hbm)
     nisa.dma_copy(dst=out[0:n, c * Hc:(c + 1) * Hc], src=h_sb[0:n, c * Hc:(c + 1) * Hc], **_X)
     states = []
@@ -496,13 +514,16 @@ _wrapped = wrap_nki(_dn_layers_kernel)
 
 
 def dn_layers_step(h, layers: list, ranks: tuple, eps: float, vec_outer: bool = False, debug: int = 0,
-                   nbuf_in: int = 12, nbuf_mlp: int = 20):
+                   nbuf_in: int = 12, nbuf_mlp: int = 20, heads: tuple | None = None):
     """Run up to MAX_LAYERS consecutive DeltaNet layers of a decode step in one kernel call.
 
     ``layers``: one dict per layer with the LAYER_ARGS names (``oh_t`` may be omitted).
     Returns the last layer's output [n, H].
     """
     assert 1 <= len(layers) <= MAX_LAYERS
+    if heads is None:  # the rank's (key, value) heads; inferred for an even split (TP 4 / 8)
+        VHr = layers[0]["a_log"].shape[1]
+        heads = ((layers[0]["conv_w"].shape[1] // _R - VHr) // 2, VHr)
     kw = {}
     for i, lay in enumerate(layers):
         lay = dict(lay)
@@ -511,15 +532,16 @@ def dn_layers_step(h, layers: list, ranks: tuple, eps: float, vec_outer: bool = 
             t = lay[name]
             kw[f"{name}_{i}"] = t.contiguous() if name in ("oh", "oh_t", "keep", "pages") else t
     outs = _wrapped[2](h=h.contiguous(), **kw, replica_groups=ranks, eps=float(eps), vec_outer=int(vec_outer),
-                       debug=int(debug), nbuf_in=int(nbuf_in), nbuf_mlp=int(nbuf_mlp))
+                       debug=int(debug), nbuf_in=int(nbuf_in), nbuf_mlp=int(nbuf_mlp),
+                       heads=(int(heads[0]), int(heads[1])))
     return outs[0]
 
 
 def dn_layer_step(h, ln1_w, ln2_w, w_in, conv_w, a_log, dt_bias, norm_w, w_out, w_gate, w_up, w_down,
                   state_a, state_b, oh, keep, pages, ranks: tuple, eps: float, vec_outer: bool = False, debug: int = 0,
-                  nbuf_in: int = 12, nbuf_mlp: int = 20):
+                  nbuf_in: int = 12, nbuf_mlp: int = 20, heads: tuple | None = None):
     """One DeltaNet decoder layer of a decode step (dn_layers_step with one layer). Returns h2 [n, H]."""
     lay = dict(ln1_w=ln1_w, ln2_w=ln2_w, w_in=w_in, conv_w=conv_w, a_log=a_log, dt_bias=dt_bias, norm_w=norm_w,
                w_out=w_out, w_gate=w_gate, w_up=w_up, w_down=w_down, state_a=state_a, state_b=state_b, oh=oh,
                keep=keep, pages=pages)
-    return dn_layers_step(h, [lay], ranks, eps, vec_outer, debug, nbuf_in, nbuf_mlp)
+    return dn_layers_step(h, [lay], ranks, eps, vec_outer, debug, nbuf_in, nbuf_mlp, heads)

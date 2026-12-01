@@ -1209,13 +1209,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         return output.contiguous()
 
     def _front_shapes_ok(self) -> bool:
-        """The shapes the fused kernels handle: Qwen3.5-27B at TP=4 or 8 (LNC=2): each rank's key and
-        value heads split evenly over the two cores (kernels/dn_front.geometry)."""
+        """The shapes the fused layer kernel handles: Qwen3.5-27B at TP=4, 8 or 16 (LNC=2). Key heads
+        split evenly over the two cores or, one per rank (TP16), are shared; value heads split
+        as evenly as they can (kernels/dn_front.core_heads)."""
         return (
-            self.world_size in (4, 8)
+            self.world_size in (4, 8, 16)
             and self.k_replicas == 1
-            and self.num_k_heads % 2 == 0
-            and self.num_v_heads % 2 == 0
+            and (self.num_k_heads % 2 == 0 or self.num_k_heads == 1)
             and self.head_k_dim == 128
             and self.head_v_dim == 128
             and self.conv_kernel_size == 4

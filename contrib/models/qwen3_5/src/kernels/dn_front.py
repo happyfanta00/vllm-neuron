@@ -53,12 +53,13 @@ def _queue(i):
 
 def _transpose_rows(x_sb, n, K):
     """x [n, K] @ SBUF -> xT [128, K / 128, n] @ SBUF (the stationary operand of a projection)."""
-    KT = K // _R
+    KT = (K + _R - 1) // _R  # a last partial tile (K % 128 rows) when K is not a multiple of 128
     xT = nl.ndarray((_R, KT, n), dtype=x_sb.dtype, buffer=nl.sbuf)
     for kt in range(KT):
+        kp = min(_R, K - kt * _R)
         tp = nl.ndarray((_R, n), dtype=x_sb.dtype, buffer=nl.psum)
-        nisa.nc_transpose(dst=tp, data=x_sb[0:n, kt * _R:(kt + 1) * _R])
-        nisa.tensor_copy(dst=xT[0:_R, kt, 0:n], src=tp)
+        nisa.nc_transpose(dst=tp[0:kp, 0:n], data=x_sb[0:n, kt * _R:kt * _R + kp])
+        nisa.tensor_copy(dst=xT[0:kp, kt, 0:n], src=tp[0:kp, 0:n])
     return xT
 
 
@@ -108,6 +109,28 @@ def _conv_segments(c, KH: int = _KH, VH: int = _VH, n_cores: int = 2):
     """
     KHr = n_cores * KH
     return ((0, KH * c, KH), (KH * _R, KHr + KH * c, KH), (2 * KH * _R, 2 * KHr + VH * c, VH))
+
+
+def core_heads(KHr: int, VHr: int, c: int, n_cores: int = 2):
+    """(KH, k0, VH, h0) of core c: its key heads k0.. (KH of them) and value heads h0.. (VH).
+
+    Key heads split evenly over the cores, or, with fewer key heads than cores (27B at TP16:
+    one key head), every core uses all of them (shared). Value heads split as evenly as they
+    can: 3 heads over two cores are 2 + 1.
+    """
+    if KHr >= n_cores:
+        KH, k0 = KHr // n_cores, c * (KHr // n_cores)
+    else:
+        KH, k0 = KHr, 0
+    VH = VHr // n_cores + (1 if c < VHr % n_cores else 0)
+    h0 = c * (VHr // n_cores) + min(c, VHr % n_cores)
+    return KH, k0, VH, h0
+
+
+def conv_segments(KHr: int, KH: int, k0: int, VH: int, h0: int):
+    """(column in the core's channel block, page row of tap 0, rows) for the q, k, v channels of a
+    core with key heads k0.. (KH) and value heads h0.. (VH), in a rank of KHr key heads."""
+    return ((0, k0, KH), (KH * _R, KHr + k0, KH), (2 * KH * _R, 2 * KHr + h0, VH))
 
 
 def geometry(KH: int, VH: int) -> dict:
@@ -301,23 +324,27 @@ def build_front_weights(qkv_w, z_w, ba_w, conv1d_w, num_cores: int = 2):
     """The per-core head-aligned copies: W_in [H, cores * BLOCK] and conv_w [4, cores * CH] (bf16).
 
     qkv_w [H, conv_dim] = [q | k | v]; z_w [H, value_dim]; ba_w [H, 2 VHr] = [b | a];
-    conv1d_w [conv_dim, 4]. The head counts of the rank follow from the shapes (TP=4: 4 key and
-    12 value heads, BLOCK 2304; TP=8: 2 and 6, BLOCK 1280).
+    conv1d_w [conv_dim, 4]. The head counts of the rank follow from the shapes. Each core's
+    block has the layout of geometry(KH, VH) for its own heads (core_heads); BLOCK and CH are
+    the widest core's, the others are zero-padded (TP=4: BLOCK 2304, CH 1280; TP=8: 1280, 640;
+    TP=16 with a shared key head: 1024, 512).
     """
     Hd = qkv_w.shape[0]
     VHr = ba_w.shape[1] // 2
     KHr = (qkv_w.shape[1] - VHr * _R) // (2 * _R)
-    KH, VH = KHr // num_cores, VHr // num_cores
-    g = geometry(KH, VH)
-    kq, kv = KH * _R, VH * _R
+    cores = [core_heads(KHr, VHr, c, num_cores) for c in range(num_cores)]
+    BLOCK = max(geometry(KH, VH)["BLOCK"] for KH, _, VH, _ in cores)
+    CH = max(geometry(KH, VH)["CH"] for KH, _, VH, _ in cores)
     blocks, convs = [], []
-    for c in range(num_cores):
-        q0, k0, v0 = kq * c, KHr * _R + kq * c, 2 * KHr * _R + kv * c
-        cols = [qkv_w[:, q0:q0 + kq], qkv_w[:, k0:k0 + kq], qkv_w[:, v0:v0 + kv], z_w[:, kv * c:kv * (c + 1)],
-                ba_w[:, VH * c:VH * (c + 1)], ba_w[:, VHr + VH * c:VHr + VH * (c + 1)]]
+    for KH, k0, VH, h0 in cores:
+        kq, kv = KH * _R, VH * _R
+        q0, kk0, v0 = k0 * _R, (KHr + k0) * _R, (2 * KHr + h0) * _R
+        cols = [qkv_w[:, q0:q0 + kq], qkv_w[:, kk0:kk0 + kq], qkv_w[:, v0:v0 + kv], z_w[:, h0 * _R:h0 * _R + kv],
+                ba_w[:, h0:h0 + VH], ba_w[:, VHr + h0:VHr + h0 + VH]]
         width = sum(t.shape[1] for t in cols)
-        cols.append(torch.zeros(Hd, g["BLOCK"] - width, dtype=qkv_w.dtype))
+        cols.append(torch.zeros(Hd, BLOCK - width, dtype=qkv_w.dtype))
         blocks.append(torch.cat(cols, dim=1))
-        ch = torch.cat([conv1d_w[q0:q0 + kq], conv1d_w[k0:k0 + kq], conv1d_w[v0:v0 + kv]], dim=0)  # [CH, 4]
+        ch = torch.cat([conv1d_w[q0:q0 + kq], conv1d_w[kk0:kk0 + kq], conv1d_w[v0:v0 + kv]], dim=0)  # [CH_c, 4]
+        ch = torch.cat([ch, torch.zeros(CH - ch.shape[0], 4, dtype=ch.dtype)], dim=0)
         convs.append(ch.t())
     return torch.cat(blocks, dim=1).contiguous(), torch.cat(convs, dim=1).contiguous()
