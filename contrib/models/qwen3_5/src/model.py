@@ -919,6 +919,10 @@ class Qwen3_5DecoderLayer(nn.Module):
         page_ids = torch.arange(1, npg + 1, device=state_idx.device, dtype=state_idx.dtype)
         oh = ((page_ids.view(npg, 1) == state_idx.view(1, n)) & live.view(1, n)).to(torch.float32)
         keep = (1.0 - oh.sum(dim=1)).view(npg, 1)
+        # read / write page of each request; a dead request gets P (out of range): it reads a
+        # zero state and writes to the null page 0
+        pg = torch.where(live, state_idx, torch.full_like(state_idx, npg + 1)).to(torch.int32)
+        pages = torch.stack([pg, pg], dim=1)
         H = la.num_v_heads
         return dn_layer_step(
             hidden_states.to(la.dtype),
@@ -937,6 +941,7 @@ class Qwen3_5DecoderLayer(nn.Module):
             la.state_b,
             oh,
             keep,
+            pages,
             tuple(la.tp_group.ranks),
             self.input_layernorm.variance_epsilon,
             vec_outer=DN_DECODE_VEC_OUTER,

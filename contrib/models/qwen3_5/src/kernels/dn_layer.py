@@ -36,6 +36,7 @@ from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
 
 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
+from . import gdr_paged as gdr
 from .deltanet_decode import _head_runs
 from .dn_front import (
     _A0,
@@ -53,6 +54,9 @@ from .dn_front import (
 )
 
 f32, bf16 = nl.float32, nl.bfloat16
+# The recurrence defers its state update to the mixer all-reduce from this batch on. (At
+# batch 4 the deferred path of the vendored kernel fails to trace; see the dev log.)
+_DEFER_MIN = 8
 
 
 # All weight loads go to the sync engine's DMA queue, in stream order, and nothing else does:
@@ -129,16 +133,53 @@ def _rmsnorm(dst_bf, h_sb, w_bf, n, H, eps):
     nisa.tensor_tensor(dst=dst_bf, data1=hf, data2=w1, op=nl.multiply)
 
 
-def _all_reduce_cols(part_sb, c, Hc, n, H, rg, tag, dtype):
+def _rmsnorm_T(h_rows, w_hbm, n, H, eps):
+    """x^T [128, H / 128, n] bf16 = Qwen3_5RMSNorm of the rows h_rows [n, H] @ SBUF, hidden on partitions.
+
+    The input is transposed first, so the norm runs on all 128 partitions (the rows layout
+    keeps n partitions busy only). The sum of squares is a free-axis reduction and one matmul
+    with a ones [128, 128] matrix, which puts each row's total on every partition (after
+    rmsnorm_mx of the Qwen3.8 fork). Rounding as in torch: (x * rsqrt(mean(x^2) + eps)) in
+    float32, times (1 + w) in float32, then bf16. Returns the projection input directly.
+    """
+    KT = H // _R
+    hT = _transpose_rows(h_rows, n, H)  # [128, KT, n] bf16, hT[p, t, b] = h[b, 128 t + p]
+    sq = nl.ndarray((_R, KT, n), dtype=f32, buffer=nl.sbuf)
+    nisa.activation(dst=sq, op=nl.square, data=hT)
+    part = nl.ndarray((_R, n), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_reduce(dst=part, op=nl.add, data=sq.permute((0, 2, 1)), axis=(2,))
+    ones = nl.ndarray((_R, _R), dtype=f32, buffer=nl.sbuf)
+    nisa.memset(dst=ones, value=1.0)
+    tot = nl.ndarray((_R, n), dtype=f32, buffer=nl.psum)
+    nisa.nc_matmul(dst=tot, stationary=ones, moving=part)
+    rinv = nl.ndarray((_R, n), dtype=f32, buffer=nl.sbuf)
+    nisa.activation(dst=rinv, op=nl.rsqrt, data=tot, scale=1.0 / H, bias=eps)
+    w_bf = nl.ndarray((_R, KT), dtype=bf16, buffer=nl.sbuf)  # w_bf[p, t] = w[128 t + p]
+    nisa.dma_copy(dst=w_bf, src=w_hbm.ap(pattern=[[1, _R], [_R, KT]], offset=0), **_X)
+    g = nl.ndarray((_R, KT), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=g, src=w_bf)
+    nisa.tensor_scalar(dst=g, data=g, op0=nl.add, operand0=1.0)
+    xs = nl.ndarray((_R, KT, n), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=xs, data1=hT, data2=rinv.expand_dim(1).broadcast(1, KT), op=nl.multiply)
+    xT = nl.ndarray((_R, KT, n), dtype=bf16, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=xT, data1=xs, data2=g.expand_dim(2).broadcast(2, n), op=nl.multiply)
+    return xT
+
+
+def _all_reduce_cols(part_sb, c, Hc, n, H, rg, tag, dtype, during=None):
     """Return the full [n, H] all-reduce over the TP group of the cores' column halves.
 
     Core c holds columns c * Hc.. of the rank's partial in ``part_sb`` [n, Hc]. Both cores
-    copy their half into one shared source; one collective sums over the ranks.
+    copy their half into one shared source; one collective sums over the ranks. ``during``,
+    a callable or None, emits work that does not need the sum (after the collective in
+    program order, so the engines do it while the collective runs).
     """
     src = nl.ndarray((n, H), dtype=dtype, buffer=nl.shared_hbm, name=f"{tag}_ar_src")
     dst = nl.ndarray((n, H), dtype=dtype, buffer=nl.shared_hbm, name=f"{tag}_ar_dst")
     nisa.dma_copy(dst=src[0:n, c * Hc:(c + 1) * Hc], src=part_sb, **_X)
     ncc.all_reduce(dsts=[dst], srcs=[src], op=nl.add, replica_group=rg)
+    if during is not None:
+        during()
     full = nl.ndarray((n, H), dtype=dtype, buffer=nl.sbuf)
     nisa.dma_copy(dst=full, src=dst, **_X)
     return full
@@ -157,7 +198,7 @@ def _swap_halves(half_sb, c, W, n, tag, dtype):
 @nki.jit
 def _dn_layer_kernel(
     h, ln1_w, ln2_w, w_in, conv_w, a_log, dt_bias, norm_w, w_out, w_gate, w_up, w_down,
-    state_a, state_b, oh, oh_t, keep, replica_groups: tuple, eps: float, vec_outer: int, debug: int = 0, nbuf_in: int = 12, nbuf_mlp: int = 20,
+    state_a, state_b, oh, oh_t, keep, pages, replica_groups: tuple, eps: float, vec_outer: int, debug: int = 0, nbuf_in: int = 12, nbuf_mlp: int = 20,
 ):
     """See the module docstring.
 
@@ -190,6 +231,13 @@ def _dn_layer_kernel(
 
     out = nl.ndarray((n, H), dtype=h.dtype, buffer=nl.shared_hbm)
 
+    # ======================= recurrent state of every request (early) =======================
+    # The recurrence (kernels/gdr_paged.py) addresses each request's page through a register.
+    # Its state loads come first in the scalar queue's program order, so they run during the
+    # input projection and do not wait for the conv window writes below.
+    runs = _head_runs(h0, h0 + _VH, crow, rows)
+    early = gdr.early_state(state_a, state_b, runs, pages, _VH, _R) if gdr.early_state_fits(n, _VH) else None
+
     # ======================= small operands =======================
     oh_sb = nl.ndarray((npg, n), dtype=f32, buffer=nl.sbuf)
     nisa.dma_copy(dst=oh_sb, src=oh, **_X)
@@ -203,19 +251,13 @@ def _dn_layer_kernel(
     nisa.dma_copy(dst=alog_sb, src=a_log.ap(pattern=[[0, n], [1, _VH]], offset=c * _VH), **_X)
     dtb_sb = nl.ndarray((n, _VH), dtype=f32, buffer=nl.sbuf)
     nisa.dma_copy(dst=dtb_sb, src=dt_bias.ap(pattern=[[0, n], [1, _VH]], offset=c * _VH), **_X)
-    ln1 = nl.ndarray((n, H), dtype=bf16, buffer=nl.sbuf)
-    nisa.dma_copy(dst=ln1, src=ln1_w.ap(pattern=[[0, n], [1, H]], offset=0), **_X)
-    ln2 = nl.ndarray((n, H), dtype=bf16, buffer=nl.sbuf)
-    nisa.dma_copy(dst=ln2, src=ln2_w.ap(pattern=[[0, n], [1, H]], offset=0), **_X)
     nw = nl.ndarray((n, _R), dtype=bf16, buffer=nl.sbuf)
     nisa.dma_copy(dst=nw, src=norm_w.ap(pattern=[[0, n], [1, _R]], offset=0), **_X)
 
     # ======================= input norm + projection =======================
     h_sb = nl.ndarray((n, H), dtype=h.dtype, buffer=nl.sbuf)
     nisa.dma_copy(dst=h_sb, src=h, **_X)
-    xn = nl.ndarray((n, H), dtype=bf16, buffer=nl.sbuf)
-    _rmsnorm(xn, h_sb, ln1, n, H, eps)
-    xT = _transpose_rows(xn, n, H)
+    xT = _rmsnorm_T(h_sb, ln1_w, n, H, eps)
     proj = nl.ndarray((n, _BLOCK), dtype=bf16, buffer=nl.sbuf)
     ws = _WeightStream("w")
     in_pool = ws.pool(nbuf_in)
@@ -269,10 +311,10 @@ def _dn_layer_kernel(
                 src=newp[0:npg, t * _CH + col:t * _CH + col + nr * _R], **_X,
             )
 
-    # ======================= q, k, v, beta, e^g in page order -> scratch =======================
-    qx = nl.ndarray((n, _VH * _R), dtype=f32, buffer=nl.sbuf)
-    kx = nl.ndarray((n, _VH * _R), dtype=f32, buffer=nl.sbuf)
-    for dst, base, scale in ((qx, 0, _R ** -0.5), (kx, _KH * _R, None)):
+    # ======================= q, k (per key head), v, beta, e^g: request order =======================
+    qn = nl.ndarray((n, _KH * _R), dtype=f32, buffer=nl.sbuf)
+    kn = nl.ndarray((n, _KH * _R), dtype=f32, buffer=nl.sbuf)
+    for dst, base, scale in ((qn, 0, _R ** -0.5), (kn, _KH * _R, None)):
         for kh in range(_KH):
             seg = actf[0:n, base + kh * _R:base + (kh + 1) * _R]
             sq = nl.ndarray((n, _R), dtype=f32, buffer=nl.sbuf)
@@ -280,13 +322,10 @@ def _dn_layer_kernel(
             nisa.activation_reduce(dst=sq, op=nl.square, data=seg, reduce_op=nl.add, reduce_res=ss)
             rn = nl.ndarray((n, 1), dtype=f32, buffer=nl.sbuf)
             nisa.activation(dst=rn, op=nl.rsqrt, data=ss, bias=1e-6)
-            normed = nl.ndarray((n, _R), dtype=f32, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=normed, data=seg, op0=nl.multiply, operand0=rn)
+            out_k = dst[0:n, kh * _R:(kh + 1) * _R]
+            nisa.tensor_scalar(dst=out_k, data=seg, op0=nl.multiply, operand0=rn)
             if scale is not None:
-                nisa.tensor_scalar(dst=normed, data=normed, op0=nl.multiply, operand0=scale)
-            for j in range(3):
-                vh = kh * 3 + j
-                nisa.tensor_copy(dst=dst[0:n, vh * _R:(vh + 1) * _R], src=normed)
+                nisa.tensor_scalar(dst=out_k, data=out_k, op0=nl.multiply, operand0=scale)
     bfl = nl.ndarray((n, _VH), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_copy(dst=bfl, src=proj[0:n, _B0:_B0 + _VH])
     beta = nl.ndarray((n, _VH), dtype=f32, buffer=nl.sbuf)
@@ -302,165 +341,82 @@ def _dn_layer_kernel(
     nisa.scalar_tensor_tensor(dst=g, data=ea, op0=nl.multiply, operand0=-1.0, op1=nl.multiply, operand1=sp)
     eg = nl.ndarray((n, _VH), dtype=f32, buffer=nl.sbuf)
     nisa.activation(dst=eg, op=nl.exp, data=g)
-    bx = nl.ndarray((n, _VH * _R), dtype=f32, buffer=nl.sbuf)
-    for vh in range(_VH):
-        nisa.memset(dst=bx[0:n, vh * _R:(vh + 1) * _R], value=0.0)
-        nisa.tensor_scalar(dst=bx[0:n, vh * _R:(vh + 1) * _R], data=bx[0:n, vh * _R:(vh + 1) * _R],
-                           op0=nl.add, operand0=beta[0:n, vh:vh + 1])
     vsl = nl.ndarray((n, _VH * _R), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_copy(dst=vsl, src=actf[0:n, 2 * _KH * _R:_CH])
 
-    scr = {}
-    for name, src in (("q", qx), ("k", kx), ("v", vsl), ("b", bx)):
-        pg = nl.ndarray((npg, _VH * _R), dtype=f32, buffer=nl.sbuf)
-        _map_rows(pg, oht_sb, src, npg, _VH * _R)
-        t_hbm = nl.ndarray((npg, _VH * _R), dtype=f32, buffer=nl.private_hbm, name=f"scr_{name}")
-        nisa.dma_copy(dst=t_hbm, src=pg, **_X)
-        scr[name] = t_hbm
-    egp = nl.ndarray((npg, _VH), dtype=f32, buffer=nl.sbuf)
-    _map_rows(egp, oht_sb, eg, npg, _VH)
-    nisa.tensor_scalar(dst=egp, data=egp, op0=nl.add, operand0=keep_sb)
-    eg_hbm = nl.ndarray((npg, _VH), dtype=f32, buffer=nl.private_hbm, name="scr_eg")
-    nisa.dma_copy(dst=eg_hbm, src=egp, **_X)
-
-    # ======================= recurrence (kernels/deltanet_decode.py) =======================
-    S_sb = nl.ndarray((_R, nbh, _R), dtype=f32, buffer=nl.sbuf)
-    runs = _head_runs(h0, h0 + _VH, crow, rows)
-    for b in range(npg):
-        for half, j0, j1, k0, k1, row0 in runs:
-            src_t = state_a if half == 0 else state_b
-            nisa.dma_copy(
-                dst=S_sb[k0:k1, b * _VH + j0:b * _VH + j1, 0:_R],
-                src=src_t.ap(pattern=[[_R, k1 - k0], [_R * _R, j1 - j0], [1, _R]],
-                             offset=((b + 1) * rows + row0) * _R), **_X,
-            )
+    # ======================= recurrence (kernels/gdr_paged.py, key-major) =======================
+    # o_cols[v, h * n + b]: the output of request b, value head h. With ``deferred`` the call
+    # computes o only; the state update runs during the mixer all-reduce below.
     F = _VH * _R
-    qn = nl.ndarray((nbh, _R), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=qn, src=scr["q"].ap(pattern=[[_R, nbh], [1, _R]], offset=0), **_X)
-    kn = nl.ndarray((nbh, _R), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=kn, src=scr["k"].ap(pattern=[[_R, nbh], [1, _R]], offset=0), **_X)
-    v_row = nl.ndarray((1, nbh * _R), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=v_row, src=scr["v"].ap(pattern=[[0, 1], [1, nbh * _R]], offset=0), **_X)
-    b_row = nl.ndarray((1, nbh * _R), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=b_row, src=scr["b"].ap(pattern=[[0, 1], [1, nbh * _R]], offset=0), **_X)
-    k_row = nl.ndarray((1, nbh * _R), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=k_row, src=scr["k"].ap(pattern=[[0, 1], [1, nbh * _R]], offset=0), **_X)
-    eg_rep = nl.ndarray((_R, nbh), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=eg_rep, src=eg_hbm.ap(pattern=[[0, _R], [1, nbh]], offset=0), **_X)
+    o_cols = nl.ndarray((_R, _VH * n), dtype=f32, buffer=nl.sbuf)
+    deferred = [] if n >= _DEFER_MIN else None
+    gdr.gated_delta_rule_paged(o_cols, qn, kn, vsl, beta, eg, state_a, state_b, runs, pages, _KH,
+                               key_major=True, early=early, deferred=deferred)
 
-    qT_ps = nl.ndarray((_R, nbh), dtype=f32, buffer=nl.psum)
-    nisa.nc_transpose(dst=qT_ps, data=qn)
-    qT = nl.ndarray((_R, nbh), dtype=f32, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=qT, src=qT_ps)
-    kT_ps = nl.ndarray((_R, nbh), dtype=f32, buffer=nl.psum)
-    nisa.nc_transpose(dst=kT_ps, data=kn)
-    kT = nl.ndarray((_R, nbh), dtype=f32, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=kT, src=kT_ps)
-
-    G = 4
-    ngroups = (nbh + G - 1) // G
-    for bh in range(nbh):
-        nisa.tensor_scalar(dst=S_sb[0:_R, bh, 0:_R], data=S_sb[0:_R, bh, 0:_R], op0=nl.multiply,
-                           operand0=eg_rep[0:_R, bh:bh + 1])
-    ks_row = nl.ndarray((1, nbh * _R), dtype=f32, buffer=nl.sbuf)
-    for gi in range(ngroups):
-        g0, g1 = gi * G, min(nbh, gi * G + G)
-        ks_ps = nl.ndarray((1, G * _R), dtype=f32, buffer=nl.psum)
-        for bh in range(g0, g1):
-            nisa.nc_matmul(dst=ks_ps[0:1, (bh - g0) * _R:(bh - g0 + 1) * _R], stationary=kT[0:_R, bh:bh + 1],
-                           moving=S_sb[0:_R, bh, 0:_R])
-        nisa.tensor_copy(dst=ks_row[0:1, g0 * _R:g1 * _R], src=ks_ps[0:1, 0:(g1 - g0) * _R])
-    tmp_row = nl.ndarray((1, nbh * _R), dtype=f32, buffer=nl.sbuf)
-    nisa.tensor_tensor(dst=tmp_row, data1=v_row, data2=ks_row, op=nl.subtract)
-    d_row = nl.ndarray((1, nbh * _R), dtype=f32, buffer=nl.sbuf)
-    nisa.tensor_tensor(dst=d_row, data1=tmp_row, data2=b_row, op=nl.multiply)
-    if vec_outer:
-        ones_row = nl.ndarray((1, _R), dtype=f32, buffer=nl.sbuf)
-        nisa.memset(dst=ones_row, value=1.0)
-        for gi in range(ngroups):
-            g0, g1 = gi * G, min(nbh, gi * G + G)
-            db_ps = nl.ndarray((_R, G * _R), dtype=f32, buffer=nl.psum)
-            nisa.nc_matmul(dst=db_ps[0:_R, 0:(g1 - g0) * _R], stationary=ones_row[0:1, 0:_R],
-                           moving=d_row[0:1, g0 * _R:g1 * _R])
-            for bh in range(g0, g1):
-                nisa.scalar_tensor_tensor(dst=S_sb[0:_R, bh, 0:_R],
-                                          data=db_ps[0:_R, (bh - g0) * _R:(bh - g0 + 1) * _R],
-                                          op0=nl.multiply, operand0=kT[0:_R, bh:bh + 1], op1=nl.add,
-                                          operand1=S_sb[0:_R, bh, 0:_R])
-    else:
-        for gi in range(ngroups):
-            g0, g1 = gi * G, min(nbh, gi * G + G)
-            op_ps = nl.ndarray((_R, G * _R), dtype=f32, buffer=nl.psum)
-            for bh in range(g0, g1):
-                nisa.nc_matmul(dst=op_ps[0:_R, (bh - g0) * _R:(bh - g0 + 1) * _R],
-                               stationary=k_row[0:1, bh * _R:(bh + 1) * _R], moving=d_row[0:1, bh * _R:(bh + 1) * _R])
-            for bh in range(g0, g1):
-                nisa.tensor_tensor(dst=S_sb[0:_R, bh, 0:_R], data1=S_sb[0:_R, bh, 0:_R],
-                                   data2=op_ps[0:_R, (bh - g0) * _R:(bh - g0 + 1) * _R], op=nl.add)
-    o_row = nl.ndarray((1, nbh * _R), dtype=f32, buffer=nl.sbuf)
-    for gi in range(ngroups):
-        g0, g1 = gi * G, min(nbh, gi * G + G)
-        o_ps = nl.ndarray((1, G * _R), dtype=f32, buffer=nl.psum)
-        for bh in range(g0, g1):
-            nisa.nc_matmul(dst=o_ps[0:1, (bh - g0) * _R:(bh - g0 + 1) * _R], stationary=qT[0:_R, bh:bh + 1],
-                           moving=S_sb[0:_R, bh, 0:_R])
-        nisa.tensor_copy(dst=o_row[0:1, g0 * _R:g1 * _R], src=o_ps[0:1, 0:(g1 - g0) * _R])
-    for b in range(npg):
-        for half, j0, j1, k0, k1, row0 in runs:
-            dst_t = state_a if half == 0 else state_b
-            nisa.dma_copy(
-                dst=dst_t.ap(pattern=[[_R, k1 - k0], [_R * _R, j1 - j0], [1, _R]],
-                             offset=((b + 1) * rows + row0) * _R),
-                src=S_sb[k0:k1, b * _VH + j0:b * _VH + j1, 0:_R], **_X,
-            )
-
-    # ======================= core output -> request order, gated RMSNorm =======================
-    o_hbm = nl.ndarray((npg, F), dtype=f32, buffer=nl.private_hbm, name="scr_o")
-    nisa.dma_copy(dst=o_hbm.ap(pattern=[[0, 1], [1, npg * F]], offset=0), src=o_row, **_X)
-    o_pg = nl.ndarray((npg, F), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=o_pg, src=o_hbm, **_X)
-    core = nl.ndarray((n, F), dtype=f32, buffer=nl.sbuf)
-    _map_rows(core, oh_sb, o_pg, n, F)
-    zf = nl.ndarray((n, F), dtype=f32, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=zf, src=proj[0:n, _Z0:_Z0 + F])
-    sz = nl.ndarray((n, F), dtype=f32, buffer=nl.sbuf)
-    nisa.activation(dst=sz, op=nl.silu, data=zf)
-    y_half = nl.ndarray((n, F), dtype=bf16, buffer=nl.sbuf)
+    # ======================= gated RMSNorm, V on partitions =======================
+    # y^T[v, h, b] = (norm_w * (o * rsqrt(mean_v(o^2) + eps)).to(bf16)) * silu(z): the torch
+    # rounding points of Qwen3_5GatedDeltaNet._output. The mean over v is a ones matmul.
+    N_cols = _VH * n
+    zT = nl.ndarray((_R, N_cols), dtype=f32, buffer=nl.sbuf)
     for vh in range(_VH):
-        sl = slice(vh * _R, (vh + 1) * _R)
-        sq = nl.ndarray((n, _R), dtype=f32, buffer=nl.sbuf)
-        ss = nl.ndarray((n, 1), dtype=f32, buffer=nl.sbuf)
-        nisa.activation_reduce(dst=sq, op=nl.square, data=core[0:n, sl], reduce_op=nl.add, reduce_res=ss)
-        var = nl.ndarray((n, 1), dtype=f32, buffer=nl.sbuf)
-        nisa.tensor_scalar(dst=var, data=ss, op0=nl.multiply, operand0=1.0 / _R)
-        rn = nl.ndarray((n, 1), dtype=f32, buffer=nl.sbuf)
-        nisa.activation(dst=rn, op=nl.rsqrt, data=var, bias=eps)
-        t_bf = nl.ndarray((n, _R), dtype=bf16, buffer=nl.sbuf)
-        nisa.tensor_scalar(dst=t_bf, data=core[0:n, sl], op0=nl.multiply, operand0=rn)
-        t2 = nl.ndarray((n, _R), dtype=bf16, buffer=nl.sbuf)
-        nisa.tensor_tensor(dst=t2, data1=nw, data2=t_bf, op=nl.multiply)
-        nisa.tensor_tensor(dst=y_half[0:n, sl], data1=t2, data2=sz[0:n, sl], op=nl.multiply)
+        tp = nl.ndarray((_R, n), dtype=bf16, buffer=nl.psum)
+        nisa.nc_transpose(dst=tp, data=proj[0:n, _Z0 + vh * _R:_Z0 + (vh + 1) * _R])
+        nisa.activation(dst=zT[0:_R, vh * n:(vh + 1) * n], op=nl.silu, data=tp)
+    nw_col = nl.ndarray((_R, 1), dtype=bf16, buffer=nl.sbuf)
+    nisa.dma_copy(dst=nw_col, src=norm_w.ap(pattern=[[1, _R], [1, 1]], offset=0), **_X)
+    nw_f = nl.ndarray((_R, 1), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=nw_f, src=nw_col)
+    ones_col = nl.ndarray((_R, 1), dtype=f32, buffer=nl.sbuf)
+    nisa.memset(dst=ones_col, value=1.0)
+    ones_row = nl.ndarray((1, _R), dtype=f32, buffer=nl.sbuf)
+    nisa.memset(dst=ones_row, value=1.0)
+    o_sq = nl.ndarray((_R, N_cols), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=o_sq, data1=o_cols, data2=o_cols, op=nl.multiply)
+    rr = nl.ndarray((1, N_cols), dtype=f32, buffer=nl.sbuf)
+    for c0 in range(0, N_cols, 512):
+        cw_ = min(512, N_cols - c0)
+        ss_ps = nl.ndarray((1, 512), dtype=f32, buffer=nl.psum)
+        nisa.nc_matmul(dst=ss_ps[0:1, 0:cw_], stationary=ones_col, moving=o_sq[0:_R, c0:c0 + cw_])
+        nisa.activation(dst=rr[0:1, c0:c0 + cw_], op=nl.rsqrt, data=ss_ps[0:1, 0:cw_], scale=1.0 / _R, bias=eps)
+    rr_b = nl.ndarray((_R, N_cols), dtype=f32, buffer=nl.sbuf)
+    for c0 in range(0, N_cols, 512):
+        cw_ = min(512, N_cols - c0)
+        bc_ps = nl.ndarray((_R, 512), dtype=f32, buffer=nl.psum)
+        nisa.nc_matmul(dst=bc_ps[0:_R, 0:cw_], stationary=ones_row, moving=rr[0:1, c0:c0 + cw_])
+        nisa.tensor_copy(dst=rr_b[0:_R, c0:c0 + cw_], src=bc_ps[0:_R, 0:cw_])
+    t_bf = nl.ndarray((_R, N_cols), dtype=bf16, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=t_bf, data1=o_cols, data2=rr_b, op=nl.multiply)
+    t2 = nl.ndarray((_R, N_cols), dtype=bf16, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=t2, data=t_bf, op0=nl.multiply, operand0=nw_f)
+    yT_half = nl.ndarray((_R, _VH, n), dtype=bf16, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=yT_half.reshape((_R, N_cols)), data1=t2, data2=zT, op=nl.multiply)
 
     # ======================= out_proj + all-reduce + residual =======================
-    y_full = _swap_halves(y_half, c, F, n, "y", bf16)
-    yT = _transpose_rows(y_full, n, VD)
+    # the two cores' y^T halves -> the out_proj input [128, 12, n] (no transposes)
+    ybuf = nl.ndarray((_R, HV, n), dtype=bf16, buffer=nl.shared_hbm, name="y_swap")
+    nisa.dma_copy(dst=ybuf[0:_R, c * _VH:(c + 1) * _VH, 0:n], src=yT_half, **_X)
+    nisa.core_barrier(data=ybuf, cores=(0, 1))
+    yT = nl.ndarray((_R, HV, n), dtype=bf16, buffer=nl.sbuf)
+    nisa.dma_copy(dst=yT, src=ybuf, **_X)
     o_part = nl.ndarray((n, Hc), dtype=bf16, buffer=nl.sbuf)
     ws.proj(o_part, yT, w_out, c * Hc, Hc, out_pool)
-    mix = _all_reduce_cols(o_part, c, Hc, n, H, rg, "mix", bf16)
+
+    def _state_update():
+        for finish, _ in deferred or []:
+            finish()
+
+    mix = _all_reduce_cols(o_part, c, Hc, n, H, rg, "mix", bf16, during=_state_update)
+    for _, writes in deferred or []:
+        writes(mix)
     h1 = nl.ndarray((n, H), dtype=bf16, buffer=nl.sbuf)
     nisa.tensor_tensor(dst=h1, data1=h_sb, data2=mix, op=nl.add)
 
     if debug == 1:  # h1, the residual after the mixer
         nisa.dma_copy(dst=out[0:n, c * Hc:(c + 1) * Hc], src=h1[0:n, c * Hc:(c + 1) * Hc], **_X)
         return out, state_a, state_b
-    if debug == 2:  # y, the gated-norm output (value_dim columns)
-        nisa.dma_copy(dst=out[0:n, 0:VD], src=y_full, **_X)
-        return out, state_a, state_b
 
     # ======================= MLP =======================
-    x2 = nl.ndarray((n, H), dtype=bf16, buffer=nl.sbuf)
-    _rmsnorm(x2, h1, ln2, n, H, eps)
-    x2T = _transpose_rows(x2, n, H)
+    x2T = _rmsnorm_T(h1, ln2_w, n, H, eps)
     gate = nl.ndarray((n, Ic), dtype=bf16, buffer=nl.sbuf)
     ws.proj(gate, x2T, w_gate, c * Ic, Ic, mlp_pool)
     up = nl.ndarray((n, Ic), dtype=bf16, buffer=nl.sbuf)
@@ -484,12 +440,13 @@ _wrapped = wrap_nki(_dn_layer_kernel)
 
 
 def dn_layer_step(h, ln1_w, ln2_w, w_in, conv_w, a_log, dt_bias, norm_w, w_out, w_gate, w_up, w_down,
-                  state_a, state_b, oh, keep, ranks: tuple, eps: float, vec_outer: bool = False, debug: int = 0, nbuf_in: int = 12, nbuf_mlp: int = 20):
+                  state_a, state_b, oh, keep, pages, ranks: tuple, eps: float, vec_outer: bool = False, debug: int = 0, nbuf_in: int = 12, nbuf_mlp: int = 20):
     """Run one DeltaNet decoder layer of a decode step (see the module docstring). Returns h2 [n, H]."""
     out, _, _ = _wrapped[2](
         h=h.contiguous(), ln1_w=ln1_w, ln2_w=ln2_w, w_in=w_in, conv_w=conv_w, a_log=a_log, dt_bias=dt_bias,
         norm_w=norm_w, w_out=w_out, w_gate=w_gate, w_up=w_up, w_down=w_down, state_a=state_a, state_b=state_b,
-        oh=oh.contiguous(), oh_t=oh.t().contiguous(), keep=keep.contiguous(), replica_groups=ranks,
+        oh=oh.contiguous(), oh_t=oh.t().contiguous(), keep=keep.contiguous(), pages=pages.contiguous(),
+        replica_groups=ranks,
         eps=float(eps), vec_outer=int(vec_outer), debug=int(debug), nbuf_in=int(nbuf_in), nbuf_mlp=int(nbuf_mlp),
     )
     return out
