@@ -257,7 +257,8 @@ def early_state(state_a, state_b, runs, state_pages, Hv: int, K: int, interleave
     return dict(pg_row=pg_row, T=T)
 
 
-# Queue of the state DMAs (the caller may set it before tracing; see the module docstring).
+# Queue of the state DMAs (the caller may set it before tracing; see the module docstring). A list
+# of queues spreads the requests over them (request j uses STATE_DMA[j % len]).
 STATE_DMA = dict(dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar)
 
 
@@ -267,6 +268,7 @@ def _run_dmas(T, j, Hv, K, state_a, state_b, runs, reg, load: bool):
     A run (half, j0, j1, k0, k1, row0) covers local heads j0..j1-1, key rows k0..k1-1 of each,
     starting at page-half row row0. The page comes from the register ``reg``.
     """
+    q = STATE_DMA[j % len(STATE_DMA)] if isinstance(STATE_DMA, list) else STATE_DMA
     for half, j0, j1, k0, k1, row0 in runs:
         src_t = state_a if half == 0 else state_b
         P, rows, R_ = src_t.shape
@@ -275,9 +277,9 @@ def _run_dmas(T, j, Hv, K, state_a, state_b, runs, reg, load: bool):
                       scalar_offset=reg, indirect_dim=0)
         sb = T[k0:k1, j * Hv + j0 : j * Hv + j1, :]
         if load:
-            nisa.dma_copy(dst=sb, src=hbm, **STATE_DMA)
+            nisa.dma_copy(dst=sb, src=hbm, **q)
         else:
-            nisa.dma_copy(dst=hbm, src=sb, **STATE_DMA)
+            nisa.dma_copy(dst=hbm, src=sb, **q)
 
 
 def gated_delta_rule_paged(

@@ -56,6 +56,9 @@ _DEFER_MIN = 8
 import os as _os
 
 _NO_COLLECTIVE = _os.environ.get("QWEN3_5_DN_LAYER_NO_COLLECTIVE") == "1"
+# Timing experiment only: QWEN3_5_DN_LAYER_NO_SWAP=1 skips the two cores' exchanges of y and of the
+# MLP activations (each core uses its own half twice: wrong results).
+_NO_SWAP = _os.environ.get("QWEN3_5_DN_LAYER_NO_SWAP") == "1"
 
 
 # All weight loads go to the sync engine's DMA queue, in stream order, and nothing else does:
@@ -73,6 +76,12 @@ _VE = nisa.engine.vector if _os0.environ.get("QWEN3_5_DN_LAYER_VEC") == "1" else
 if _os0.environ.get("QWEN3_5_DN_LAYER_MISC_Q") == "gpsimd":
     _X = dict(dge_mode=nisa.dge_mode.swdge)
     gdr.STATE_DMA = dict(dge_mode=nisa.dge_mode.swdge)
+# Experiment (QWEN3_5_DN_LAYER_STATE_Q): the recurrence's per-request state DMAs alternate between
+# the GpSimd queue and a hardware queue: "mix" the scalar engine's, "mixsync" the sync engine's.
+_SQ = _os0.environ.get("QWEN3_5_DN_LAYER_STATE_Q", "")
+if _SQ in ("mix", "mixsync"):
+    gdr.STATE_DMA = [dict(dge_mode=nisa.dge_mode.swdge),
+                     dict(dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar if _SQ == "mix" else nisa.engine.sync)]
 _POOL_COLS = 1280  # widest weight tile (out_proj / down groups)
 
 
@@ -204,6 +213,11 @@ def _all_reduce_cols(part_sb, c, Hc, n, H, rg, tag, dtype, during=None):
 
 def _swap_halves(half_sb, c, W, n, tag, dtype):
     """The full [n, 2 W] row of the two cores' [n, W] halves (shared HBM + core barrier)."""
+    if _NO_SWAP:
+        full = nl.ndarray((n, 2 * W), dtype=dtype, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=full[0:n, 0:W], src=half_sb)
+        nisa.tensor_copy(dst=full[0:n, W:2 * W], src=half_sb)
+        return full
     buf = nl.ndarray((n, 2 * W), dtype=dtype, buffer=nl.shared_hbm, name=f"{tag}_swap")
     nisa.dma_copy(dst=buf[0:n, c * W:(c + 1) * W], src=half_sb, **_X)
     nisa.core_barrier(data=buf, cores=(0, 1))
@@ -413,11 +427,16 @@ def _layer_body(
 
     # ======================= out_proj + all-reduce + residual =======================
     # the two cores' y^T halves -> the out_proj input [128, 12, n] (no transposes)
-    ybuf = nl.ndarray((_R, HV, n), dtype=bf16, buffer=nl.shared_hbm, name=f"{tag}_y_swap")
-    nisa.dma_copy(dst=ybuf[0:_R, h0:h0 + _VH, 0:n], src=yT_half, **_X)
-    nisa.core_barrier(data=ybuf, cores=(0, 1))
     yT = nl.ndarray((_R, HV, n), dtype=bf16, buffer=nl.sbuf)
-    nisa.dma_copy(dst=yT, src=ybuf, **_X)
+    if _NO_SWAP:
+        for j in range(0, HV, _VH):
+            w_ = min(_VH, HV - j)
+            nisa.tensor_copy(dst=yT[0:_R, j:j + w_, 0:n], src=yT_half[0:_R, 0:w_, 0:n])
+    else:
+        ybuf = nl.ndarray((_R, HV, n), dtype=bf16, buffer=nl.shared_hbm, name=f"{tag}_y_swap")
+        nisa.dma_copy(dst=ybuf[0:_R, h0:h0 + _VH, 0:n], src=yT_half, **_X)
+        nisa.core_barrier(data=ybuf, cores=(0, 1))
+        nisa.dma_copy(dst=yT, src=ybuf, **_X)
     o_part = nl.ndarray((n, Hc), dtype=bf16, buffer=nl.sbuf)
     ws.proj(o_part, yT, w_out, c * Hc, Hc, out_pool)
 
