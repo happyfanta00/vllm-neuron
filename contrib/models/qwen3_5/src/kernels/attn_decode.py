@@ -26,6 +26,23 @@ from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 _P = 128
 _NEG = -3.0e38
 
+import os as _os
+
+# Experiment (QWEN3_5_ATTN_COPY_ENG=split): the PSUM -> SBUF copies of the K and P transposes
+# alternate between the GpSimd and Scalar engines instead of the compiler's choice (mostly the
+# vector engine, which this kernel saturates at batch 16). Same values.
+_SPLIT = _os.environ.get("QWEN3_5_ATTN_COPY_ENG") == "split"
+_ENGS = [nisa.engine.gpsimd, nisa.engine.scalar]
+_ci = [0]
+
+
+def _copy(dst, src):
+    if _SPLIT:
+        _ci[0] += 1
+        nisa.tensor_copy(dst=dst, src=src, engine=_ENGS[_ci[0] % 2])
+    else:
+        nisa.tensor_copy(dst=dst, src=src)
+
 
 @nki.jit
 def _attn_decode_kernel(
@@ -158,7 +175,7 @@ def _attn_decode_kernel(
                 for dt in range(ND):
                     tp = nl.ndarray((_P, _P), dtype=k_cache.dtype, buffer=nl.psum)
                     nisa.nc_transpose(dst=tp, data=K_sb[0:_P, t, dt * _P : (dt + 1) * _P])
-                    nisa.tensor_copy(dst=KT[0:_P, dt, (t - t0) * _P : (t - t0 + 1) * _P], src=tp)
+                    _copy(KT[0:_P, dt, (t - t0) * _P : (t - t0 + 1) * _P], tp)
             s_ps = nl.ndarray((gh, TPB * _P), dtype=nl.float32, buffer=nl.psum)
             for dt in range(ND):
                 nisa.nc_matmul(
@@ -206,7 +223,7 @@ def _attn_decode_kernel(
             tp = nl.ndarray((_P, gh), dtype=v_cache.dtype, buffer=nl.psum)
             nisa.nc_transpose(dst=tp, data=Pb[0:gh, t * _P : (t + 1) * _P])
             PT = nl.ndarray((_P, gh), dtype=v_cache.dtype, buffer=nl.sbuf)
-            nisa.tensor_copy(dst=PT, src=tp)
+            _copy(PT, tp)
             nisa.nc_matmul(dst=o_ps, stationary=PT, moving=V_sb[0:_P, t, 0:d], accumulate=(t > 0))
         tpc = nl.ndarray((1, gh), dtype=v_cache.dtype, buffer=nl.psum)
         nisa.nc_transpose(dst=tpc, data=Pb[0:gh, ctx : ctx + 1])
