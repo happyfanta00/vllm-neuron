@@ -100,9 +100,22 @@ def _map_rows(dst_sb, sel, src_sb, rows_out, F):
         nisa.tensor_copy(dst=dst_sb[0:rows_out, c0:c1], src=ps[0:rows_out, 0:c1 - c0])
 
 
-def _conv_segments(c):
-    """(column in the core's channel block, page row of tap 0, rows) for q, k, v of core c."""
-    return ((0, 2 * c, 2), (2 * _R, 4 + 2 * c, 2), (4 * _R, 8 + 6 * c, 6))
+def _conv_segments(c, KH: int = _KH, VH: int = _VH, n_cores: int = 2):
+    """(column in the core's channel block, page row of tap 0, rows) for q, k, v of core c.
+
+    A rank's conv channels are [q (KHr heads) | k (KHr) | v (VHr)] of 128, KHr = n_cores * KH;
+    core c owns key heads KH c.. and value heads VH c... (TP=4: KH = 2, VH = 6.)
+    """
+    KHr = n_cores * KH
+    return ((0, KH * c, KH), (KH * _R, KHr + KH * c, KH), (2 * KH * _R, 2 * KHr + VH * c, VH))
+
+
+def geometry(KH: int, VH: int) -> dict:
+    """Per-core column layout of the front-end weight block for KH key and VH value heads per core."""
+    CH = (2 * KH + VH) * _R
+    B0 = CH + VH * _R
+    A0 = B0 + VH
+    return dict(KH=KH, VH=VH, CH=CH, Z0=CH, B0=B0, A0=A0, BLOCK=(A0 + VH + 255) // 256 * 256)
 
 
 @nki.jit
@@ -285,20 +298,26 @@ def dn_front_step(x, w_in, conv_w, a_log, dt_bias, state_a, oh, keep):
 
 
 def build_front_weights(qkv_w, z_w, ba_w, conv1d_w, num_cores: int = 2):
-    """The per-core head-aligned copies: W_in [H, cores * 2304] and conv_w [4, cores * 1280] (bf16).
+    """The per-core head-aligned copies: W_in [H, cores * BLOCK] and conv_w [4, cores * CH] (bf16).
 
-    qkv_w [H, 2560] = [q | k | v]; z_w [H, 1536]; ba_w [H, 24] = [b | a]; conv1d_w [2560, 4].
+    qkv_w [H, conv_dim] = [q | k | v]; z_w [H, value_dim]; ba_w [H, 2 VHr] = [b | a];
+    conv1d_w [conv_dim, 4]. The head counts of the rank follow from the shapes (TP=4: 4 key and
+    12 value heads, BLOCK 2304; TP=8: 2 and 6, BLOCK 1280).
     """
     Hd = qkv_w.shape[0]
+    VHr = ba_w.shape[1] // 2
+    KHr = (qkv_w.shape[1] - VHr * _R) // (2 * _R)
+    KH, VH = KHr // num_cores, VHr // num_cores
+    g = geometry(KH, VH)
+    kq, kv = KH * _R, VH * _R
     blocks, convs = [], []
     for c in range(num_cores):
-        cols = [qkv_w[:, 256 * c:256 * (c + 1)], qkv_w[:, 512 + 256 * c:512 + 256 * (c + 1)],
-                qkv_w[:, 1024 + 768 * c:1024 + 768 * (c + 1)], z_w[:, 768 * c:768 * (c + 1)],
-                ba_w[:, 6 * c:6 * (c + 1)], ba_w[:, 12 + 6 * c:12 + 6 * (c + 1)]]
+        q0, k0, v0 = kq * c, KHr * _R + kq * c, 2 * KHr * _R + kv * c
+        cols = [qkv_w[:, q0:q0 + kq], qkv_w[:, k0:k0 + kq], qkv_w[:, v0:v0 + kv], z_w[:, kv * c:kv * (c + 1)],
+                ba_w[:, VH * c:VH * (c + 1)], ba_w[:, VHr + VH * c:VHr + VH * (c + 1)]]
         width = sum(t.shape[1] for t in cols)
-        cols.append(torch.zeros(Hd, _BLOCK - width, dtype=qkv_w.dtype))
+        cols.append(torch.zeros(Hd, g["BLOCK"] - width, dtype=qkv_w.dtype))
         blocks.append(torch.cat(cols, dim=1))
-        ch = torch.cat([conv1d_w[256 * c:256 * (c + 1)], conv1d_w[512 + 256 * c:512 + 256 * (c + 1)],
-                        conv1d_w[1024 + 768 * c:1024 + 768 * (c + 1)]], dim=0)  # [1280, 4]
+        ch = torch.cat([conv1d_w[q0:q0 + kq], conv1d_w[k0:k0 + kq], conv1d_w[v0:v0 + kv]], dim=0)  # [CH, 4]
         convs.append(ch.t())
     return torch.cat(blocks, dim=1).contiguous(), torch.cat(convs, dim=1).contiguous()

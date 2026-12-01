@@ -1209,15 +1209,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         return output.contiguous()
 
     def _front_shapes_ok(self) -> bool:
-        """The shapes kernels/dn_front.py is written for: TP=4 of Qwen3.5-27B, LNC=2."""
+        """The shapes the fused kernels handle: Qwen3.5-27B at TP=4 or 8 (LNC=2): each rank's key and
+        value heads split evenly over the two cores (kernels/dn_front.geometry)."""
         return (
-            self.world_size == 4
-            and self.num_k_heads == 4
-            and self.num_v_heads == 12
+            self.world_size in (4, 8)
+            and self.k_replicas == 1
+            and self.num_k_heads % 2 == 0
+            and self.num_v_heads % 2 == 0
             and self.head_k_dim == 128
             and self.head_v_dim == 128
             and self.conv_kernel_size == 4
-            and self.conv_dim == 2560
+            and self.conv_dim == (2 * self.num_k_heads + self.num_v_heads) * 128
         )
 
     def _forward_decode_front(self, hidden_states, state_idx, live, num_reqs):
