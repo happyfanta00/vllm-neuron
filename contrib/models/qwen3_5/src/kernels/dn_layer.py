@@ -57,6 +57,10 @@ f32, bf16 = nl.float32, nl.bfloat16
 # The recurrence defers its state update to the mixer all-reduce from this batch on. (At
 # batch 4 the deferred path of the vendored kernel fails to trace; see the dev log.)
 _DEFER_MIN = 8
+# Timing experiment only (see _all_reduce_cols): QWEN3_5_DN_LAYER_NO_COLLECTIVE=1.
+import os as _os
+
+_NO_COLLECTIVE = _os.environ.get("QWEN3_5_DN_LAYER_NO_COLLECTIVE") == "1"
 
 
 # All weight loads go to the sync engine's DMA queue, in stream order, and nothing else does:
@@ -177,7 +181,11 @@ def _all_reduce_cols(part_sb, c, Hc, n, H, rg, tag, dtype, during=None):
     src = nl.ndarray((n, H), dtype=dtype, buffer=nl.shared_hbm, name=f"{tag}_ar_src")
     dst = nl.ndarray((n, H), dtype=dtype, buffer=nl.shared_hbm, name=f"{tag}_ar_dst")
     nisa.dma_copy(dst=src[0:n, c * Hc:(c + 1) * Hc], src=part_sb, **_X)
-    ncc.all_reduce(dsts=[dst], srcs=[src], op=nl.add, replica_group=rg)
+    if _NO_COLLECTIVE:  # timing experiment only: a local copy instead of the all-reduce (wrong sums)
+        nisa.core_barrier(data=src, cores=(0, 1))
+        nisa.dma_copy(dst=dst, src=src, **_X)
+    else:
+        ncc.all_reduce(dsts=[dst], srcs=[src], op=nl.add, replica_group=rg)
     if during is not None:
         during()
     full = nl.ndarray((n, H), dtype=dtype, buffer=nl.sbuf)
@@ -195,27 +203,17 @@ def _swap_halves(half_sb, c, W, n, tag, dtype):
     return full
 
 
-@nki.jit
-def _dn_layer_kernel(
-    h, ln1_w, ln2_w, w_in, conv_w, a_log, dt_bias, norm_w, w_out, w_gate, w_up, w_down,
-    state_a, state_b, oh, oh_t, keep, pages, replica_groups: tuple, eps: float, vec_outer: int, debug: int = 0, nbuf_in: int = 12, nbuf_mlp: int = 20,
+def _layer_body(
+    c, n_prgs, h_sb, ln1_w, ln2_w, w_in, conv_w, a_log, dt_bias, norm_w, w_out, w_gate, w_up, w_down,
+    state_a, state_b, oh, oh_t, keep, pages, rg, eps, vec_outer, ws, in_pool, out_pool, mlp_pool, tag, debug=0,
 ):
-    """See the module docstring.
+    """One decoder layer on the rows ``h_sb`` [n, H] bf16 @ SBUF; returns the next rows [n, H] @ SBUF.
 
-    Args:
-        h: [n, H] bf16, the layer input (residual stream).
-        ln1_w, ln2_w: [1, H] bf16, input_layernorm / post_attention_layernorm weights.
-        w_in: [H, 2 * 2304] bf16 (dn_front.build_front_weights); conv_w [4, 2 * 1280] bf16.
-        a_log, dt_bias: [1, 12] float32. norm_w: [1, 128] bf16 (gated norm weight).
-        w_out: [1536, H] bf16. w_gate, w_up: [H, I] bf16. w_down: [I, H] bf16 (I = 4352).
-        state_a, state_b: [P, rows, 128] float32 state page halves (updated in place).
-        oh [Np, n], oh_t [n, Np], keep [Np, 1]: float32, as in dn_front.
-
-    Returns:
-        h2 [n, H] bf16, and state_a, state_b.
+    The weight stream ``ws`` and its pools are the kernel's, shared by the layers of one call,
+    so the loads of the next layer follow those of this layer on the sync queue. ``tag`` names
+    this layer's shared-HBM buffers.
     """
-    _, n_prgs, c = get_verified_program_sharding_info("dn_layer", (0, 1), 2)
-    n, H = h.shape
+    n, H = h_sb.shape
     npg = oh.shape[0]
     P, rows, _ = state_a.shape
     HV = n_prgs * _VH
@@ -225,11 +223,7 @@ def _dn_layer_kernel(
     Ic = I // n_prgs
     Hc = H // n_prgs
     VD = HV * _R  # value_dim 1536
-    rg = ReplicaGroup([list(replica_groups)])
-    nbh = npg * _VH
     h0 = c * _VH
-
-    out = nl.ndarray((n, H), dtype=h.dtype, buffer=nl.shared_hbm)
 
     # ======================= recurrent state of every request (early) =======================
     # The recurrence (kernels/gdr_paged.py) addresses each request's page through a register.
@@ -255,14 +249,8 @@ def _dn_layer_kernel(
     nisa.dma_copy(dst=nw, src=norm_w.ap(pattern=[[0, n], [1, _R]], offset=0), **_X)
 
     # ======================= input norm + projection =======================
-    h_sb = nl.ndarray((n, H), dtype=h.dtype, buffer=nl.sbuf)
-    nisa.dma_copy(dst=h_sb, src=h, **_X)
     xT = _rmsnorm_T(h_sb, ln1_w, n, H, eps)
     proj = nl.ndarray((n, _BLOCK), dtype=bf16, buffer=nl.sbuf)
-    ws = _WeightStream("w")
-    in_pool = ws.pool(nbuf_in)
-    out_pool = ws.pool(_WeightStream.tiles_of(VD // _R, Hc))  # one buffer per out_proj tile: no reuse
-    mlp_pool = ws.pool(nbuf_mlp)
     ws.proj(proj, xT, w_in, c * _BLOCK, _BLOCK, in_pool)
 
     # ======================= conv window of each page / request =======================
@@ -393,7 +381,7 @@ def _dn_layer_kernel(
 
     # ======================= out_proj + all-reduce + residual =======================
     # the two cores' y^T halves -> the out_proj input [128, 12, n] (no transposes)
-    ybuf = nl.ndarray((_R, HV, n), dtype=bf16, buffer=nl.shared_hbm, name="y_swap")
+    ybuf = nl.ndarray((_R, HV, n), dtype=bf16, buffer=nl.shared_hbm, name=f"{tag}_y_swap")
     nisa.dma_copy(dst=ybuf[0:_R, c * _VH:(c + 1) * _VH, 0:n], src=yT_half, **_X)
     nisa.core_barrier(data=ybuf, cores=(0, 1))
     yT = nl.ndarray((_R, HV, n), dtype=bf16, buffer=nl.sbuf)
@@ -405,15 +393,14 @@ def _dn_layer_kernel(
         for finish, _ in deferred or []:
             finish()
 
-    mix = _all_reduce_cols(o_part, c, Hc, n, H, rg, "mix", bf16, during=_state_update)
+    mix = _all_reduce_cols(o_part, c, Hc, n, H, rg, f"{tag}_mix", bf16, during=_state_update)
     for _, writes in deferred or []:
         writes(mix)
     h1 = nl.ndarray((n, H), dtype=bf16, buffer=nl.sbuf)
     nisa.tensor_tensor(dst=h1, data1=h_sb, data2=mix, op=nl.add)
 
     if debug == 1:  # h1, the residual after the mixer
-        nisa.dma_copy(dst=out[0:n, c * Hc:(c + 1) * Hc], src=h1[0:n, c * Hc:(c + 1) * Hc], **_X)
-        return out, state_a, state_b
+        return h1
 
     # ======================= MLP =======================
     x2T = _rmsnorm_T(h1, ln2_w, n, H, eps)
@@ -425,28 +412,104 @@ def _dn_layer_kernel(
     nisa.activation(dst=sg, op=nl.silu, data=gate)
     m_half = nl.ndarray((n, Ic), dtype=bf16, buffer=nl.sbuf)
     nisa.tensor_tensor(dst=m_half, data1=sg, data2=up, op=nl.multiply)
-    m_full = _swap_halves(m_half, c, Ic, n, "m", bf16)
+    m_full = _swap_halves(m_half, c, Ic, n, f"{tag}_m", bf16)
     mT = _transpose_rows(m_full, n, I)
     d_part = nl.ndarray((n, Hc), dtype=bf16, buffer=nl.sbuf)
     ws.proj(d_part, mT, w_down, c * Hc, Hc, mlp_pool)
-    mlp = _all_reduce_cols(d_part, c, Hc, n, H, rg, "mlp", bf16)
-    h2 = nl.ndarray((n, Hc), dtype=bf16, buffer=nl.sbuf)
-    nisa.tensor_tensor(dst=h2, data1=h1[0:n, c * Hc:(c + 1) * Hc], data2=mlp[0:n, c * Hc:(c + 1) * Hc], op=nl.add)
-    nisa.dma_copy(dst=out[0:n, c * Hc:(c + 1) * Hc], src=h2, **_X)
-    return out, state_a, state_b
+    mlp = _all_reduce_cols(d_part, c, Hc, n, H, rg, f"{tag}_mlp", bf16)
+    h2 = nl.ndarray((n, H), dtype=bf16, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=h2, data1=h1, data2=mlp, op=nl.add)
+    return h2
 
 
-_wrapped = wrap_nki(_dn_layer_kernel)
+
+
+# Per-layer tensors of _dn_layers_kernel, in order (suffix _0, _1, _2 for the layers of one call).
+LAYER_ARGS = ('ln1_w', 'ln2_w', 'w_in', 'conv_w', 'a_log', 'dt_bias', 'norm_w', 'w_out', 'w_gate', 'w_up', 'w_down', 'state_a', 'state_b', 'oh', 'oh_t', 'keep', 'pages')
+MAX_LAYERS = 3
+
+
+@nki.jit
+def _dn_layers_kernel(
+    h,
+    ln1_w_0, ln2_w_0, w_in_0, conv_w_0, a_log_0, dt_bias_0, norm_w_0, w_out_0, w_gate_0, w_up_0, w_down_0, state_a_0, state_b_0, oh_0, oh_t_0, keep_0, pages_0,
+    ln1_w_1=None, ln2_w_1=None, w_in_1=None, conv_w_1=None, a_log_1=None, dt_bias_1=None, norm_w_1=None, w_out_1=None, w_gate_1=None, w_up_1=None, w_down_1=None, state_a_1=None, state_b_1=None, oh_1=None, oh_t_1=None, keep_1=None, pages_1=None,
+    ln1_w_2=None, ln2_w_2=None, w_in_2=None, conv_w_2=None, a_log_2=None, dt_bias_2=None, norm_w_2=None, w_out_2=None, w_gate_2=None, w_up_2=None, w_down_2=None, state_a_2=None, state_b_2=None, oh_2=None, oh_t_2=None, keep_2=None, pages_2=None,
+    replica_groups: tuple = (), eps: float = 1e-6, vec_outer: int = 0, debug: int = 0, nbuf_in: int = 12, nbuf_mlp: int = 20,
+):
+    """Up to three consecutive DeltaNet decoder layers of a decode step (see the module docstring).
+
+    Args:
+        h: [n, H] bf16, the input of the first layer (residual stream).
+        <name>_<i>: the tensors of layer i (None past the last layer):
+            ln1_w, ln2_w: [1, H] bf16, input_layernorm / post_attention_layernorm weights.
+            w_in: [H, 2 * 2304] bf16 (dn_front.build_front_weights); conv_w [4, 2 * 1280] bf16.
+            a_log, dt_bias: [1, 12] float32. norm_w: [1, 128] bf16 (gated norm weight).
+            w_out: [1536, H] bf16. w_gate, w_up: [H, I] bf16. w_down: [I, H] bf16 (I = 4352).
+            state_a, state_b: [P, rows, 128] float32 state page halves (updated in place).
+            oh [Np, n], oh_t [n, Np], keep [Np, 1]: float32, as in dn_front.
+            pages: [n, 2] int32, read / write page of each request (out of range: none).
+
+    Returns:
+        the last layer's output [n, H] bf16, and each layer's state_a, state_b.
+    """
+    _, n_prgs, c = get_verified_program_sharding_info("dn_layer", (0, 1), 2)
+    n, H = h.shape
+    rg = ReplicaGroup([list(replica_groups)])
+    layers = []
+    for t in ((ln1_w_0, ln2_w_0, w_in_0, conv_w_0, a_log_0, dt_bias_0, norm_w_0, w_out_0, w_gate_0, w_up_0, w_down_0, state_a_0, state_b_0, oh_0, oh_t_0, keep_0, pages_0), (ln1_w_1, ln2_w_1, w_in_1, conv_w_1, a_log_1, dt_bias_1, norm_w_1, w_out_1, w_gate_1, w_up_1, w_down_1, state_a_1, state_b_1, oh_1, oh_t_1, keep_1, pages_1), (ln1_w_2, ln2_w_2, w_in_2, conv_w_2, a_log_2, dt_bias_2, norm_w_2, w_out_2, w_gate_2, w_up_2, w_down_2, state_a_2, state_b_2, oh_2, oh_t_2, keep_2, pages_2)):
+        if t[0] is not None:
+            layers.append(t)
+    Hc = H // n_prgs
+    VD = n_prgs * _VH * _R
+    ws = _WeightStream("w")
+    in_pool = ws.pool(nbuf_in)
+    out_pool = ws.pool(_WeightStream.tiles_of(VD // _R, Hc))  # one buffer per out_proj tile
+    # nbuf_mlp == 0: the in_proj and MLP tiles share one rotating pool in stream order, so the
+    # next layer's in_proj loads can use every buffer that this layer's MLP has finished with
+    mlp_pool = ws.pool(nbuf_mlp) if nbuf_mlp else in_pool
+
+    h_sb = nl.ndarray((n, H), dtype=h.dtype, buffer=nl.sbuf)
+    nisa.dma_copy(dst=h_sb, src=h, **_X)
+    for li, t in enumerate(layers):
+        h_sb = _layer_body(c, n_prgs, h_sb, *t, rg, eps, vec_outer, ws, in_pool, out_pool, mlp_pool, f"L{li}",
+                           debug=debug)
+    out = nl.ndarray((n, H), dtype=h.dtype, buffer=nl.shared_hbm)
+    nisa.dma_copy(dst=out[0:n, c * Hc:(c + 1) * Hc], src=h_sb[0:n, c * Hc:(c + 1) * Hc], **_X)
+    states = []
+    for t in layers:
+        states += [t[11], t[12]]
+    return (out, *states)
+
+
+_wrapped = wrap_nki(_dn_layers_kernel)
+
+
+def dn_layers_step(h, layers: list, ranks: tuple, eps: float, vec_outer: bool = False, debug: int = 0,
+                   nbuf_in: int = 12, nbuf_mlp: int = 20):
+    """Run up to MAX_LAYERS consecutive DeltaNet layers of a decode step in one kernel call.
+
+    ``layers``: one dict per layer with the LAYER_ARGS names (``oh_t`` may be omitted).
+    Returns the last layer's output [n, H].
+    """
+    assert 1 <= len(layers) <= MAX_LAYERS
+    kw = {}
+    for i, lay in enumerate(layers):
+        lay = dict(lay)
+        lay.setdefault("oh_t", lay["oh"].t().contiguous())
+        for name in LAYER_ARGS:
+            t = lay[name]
+            kw[f"{name}_{i}"] = t.contiguous() if name in ("oh", "oh_t", "keep", "pages") else t
+    outs = _wrapped[2](h=h.contiguous(), **kw, replica_groups=ranks, eps=float(eps), vec_outer=int(vec_outer),
+                       debug=int(debug), nbuf_in=int(nbuf_in), nbuf_mlp=int(nbuf_mlp))
+    return outs[0]
 
 
 def dn_layer_step(h, ln1_w, ln2_w, w_in, conv_w, a_log, dt_bias, norm_w, w_out, w_gate, w_up, w_down,
-                  state_a, state_b, oh, keep, pages, ranks: tuple, eps: float, vec_outer: bool = False, debug: int = 0, nbuf_in: int = 12, nbuf_mlp: int = 20):
-    """Run one DeltaNet decoder layer of a decode step (see the module docstring). Returns h2 [n, H]."""
-    out, _, _ = _wrapped[2](
-        h=h.contiguous(), ln1_w=ln1_w, ln2_w=ln2_w, w_in=w_in, conv_w=conv_w, a_log=a_log, dt_bias=dt_bias,
-        norm_w=norm_w, w_out=w_out, w_gate=w_gate, w_up=w_up, w_down=w_down, state_a=state_a, state_b=state_b,
-        oh=oh.contiguous(), oh_t=oh.t().contiguous(), keep=keep.contiguous(), pages=pages.contiguous(),
-        replica_groups=ranks,
-        eps=float(eps), vec_outer=int(vec_outer), debug=int(debug), nbuf_in=int(nbuf_in), nbuf_mlp=int(nbuf_mlp),
-    )
-    return out
+                  state_a, state_b, oh, keep, pages, ranks: tuple, eps: float, vec_outer: bool = False, debug: int = 0,
+                  nbuf_in: int = 12, nbuf_mlp: int = 20):
+    """One DeltaNet decoder layer of a decode step (dn_layers_step with one layer). Returns h2 [n, H]."""
+    lay = dict(ln1_w=ln1_w, ln2_w=ln2_w, w_in=w_in, conv_w=conv_w, a_log=a_log, dt_bias=dt_bias, norm_w=norm_w,
+               w_out=w_out, w_gate=w_gate, w_up=w_up, w_down=w_down, state_a=state_a, state_b=state_b, oh=oh,
+               keep=keep, pages=pages)
+    return dn_layers_step(h, [lay], ranks, eps, vec_outer, debug, nbuf_in, nbuf_mlp)
