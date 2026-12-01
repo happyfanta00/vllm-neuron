@@ -50,10 +50,47 @@ from .dn_front import (
     _conv_segments,
     _map_rows,
     _transpose_rows,
-    proj_stream,
 )
 
 f32, bf16 = nl.float32, nl.bfloat16
+
+
+# All weight loads go to the sync engine's DMA queue, in stream order, and nothing else does:
+# the queue then runs ahead of the compute by as many tiles as the pool holds. Every other
+# DMA of the kernel goes to the scalar engine's queue (_X).
+_W = dict(dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+_X = dict(dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar)
+_POOL_COLS = 1280  # widest weight tile (out_proj / down groups)
+
+
+class _WeightStream:
+    """Projections whose weight tiles stream through one rotating SBUF pool (see _W)."""
+
+    def __init__(self, nbuf: int):
+        self.pool = [nl.ndarray((_R, _POOL_COLS), dtype=bf16, buffer=nl.sbuf, name=f"wpool{i}") for i in range(nbuf)]
+        self.i = 0
+
+    def proj(self, out_sb, xT, w, c0, Nc):
+        """out_sb[n, Nc] (bf16) = x @ w[:, c0:c0 + Nc]; even column groups of at most 1280."""
+        _, KT, n = xT.shape
+        ng = (Nc + _POOL_COLS - 1) // _POOL_COLS
+        gw = ((Nc + ng - 1) // ng + _R - 1) // _R * _R
+        for g0 in range(0, Nc, gw):
+            g1 = min(Nc, g0 + gw)
+            width = g1 - g0
+            nb = (width + 511) // 512
+            ps = [nl.ndarray((n, 512), dtype=f32, buffer=nl.psum) for _ in range(nb)]
+            for kt in range(KT):
+                wt = self.pool[self.i % len(self.pool)]
+                self.i += 1
+                nisa.dma_copy(dst=wt[0:_R, 0:width], src=w[kt * _R:(kt + 1) * _R, c0 + g0:c0 + g1], **_W)
+                for b in range(nb):
+                    a, e = b * 512, min(width, (b + 1) * 512)
+                    nisa.nc_matmul(dst=ps[b][0:n, 0:e - a], stationary=xT[0:_R, kt, 0:n],
+                                   moving=wt[0:_R, a:e], accumulate=(kt > 0))
+            for b in range(nb):
+                a, e = b * 512, min(width, (b + 1) * 512)
+                nisa.tensor_copy(dst=out_sb[0:n, g0 + a:g0 + e], src=ps[b][0:n, 0:e - a])
 
 
 def _rmsnorm(dst_bf, h_sb, w_bf, n, H, eps):
@@ -82,27 +119,27 @@ def _all_reduce_cols(part_sb, c, Hc, n, H, rg, tag, dtype):
     """
     src = nl.ndarray((n, H), dtype=dtype, buffer=nl.shared_hbm, name=f"{tag}_ar_src")
     dst = nl.ndarray((n, H), dtype=dtype, buffer=nl.shared_hbm, name=f"{tag}_ar_dst")
-    nisa.dma_copy(dst=src[0:n, c * Hc:(c + 1) * Hc], src=part_sb)
+    nisa.dma_copy(dst=src[0:n, c * Hc:(c + 1) * Hc], src=part_sb, **_X)
     ncc.all_reduce(dsts=[dst], srcs=[src], op=nl.add, replica_group=rg)
     full = nl.ndarray((n, H), dtype=dtype, buffer=nl.sbuf)
-    nisa.dma_copy(dst=full, src=dst)
+    nisa.dma_copy(dst=full, src=dst, **_X)
     return full
 
 
 def _swap_halves(half_sb, c, W, n, tag, dtype):
     """The full [n, 2 W] row of the two cores' [n, W] halves (shared HBM + core barrier)."""
     buf = nl.ndarray((n, 2 * W), dtype=dtype, buffer=nl.shared_hbm, name=f"{tag}_swap")
-    nisa.dma_copy(dst=buf[0:n, c * W:(c + 1) * W], src=half_sb)
+    nisa.dma_copy(dst=buf[0:n, c * W:(c + 1) * W], src=half_sb, **_X)
     nisa.core_barrier(data=buf, cores=(0, 1))
     full = nl.ndarray((n, 2 * W), dtype=dtype, buffer=nl.sbuf)
-    nisa.dma_copy(dst=full, src=buf)
+    nisa.dma_copy(dst=full, src=buf, **_X)
     return full
 
 
 @nki.jit
 def _dn_layer_kernel(
     h, ln1_w, ln2_w, w_in, conv_w, a_log, dt_bias, norm_w, w_out, w_gate, w_up, w_down,
-    state_a, state_b, oh, oh_t, keep, replica_groups: tuple, eps: float, vec_outer: int, debug: int = 0,
+    state_a, state_b, oh, oh_t, keep, replica_groups: tuple, eps: float, vec_outer: int, debug: int = 0, nbuf: int = 40,
 ):
     """See the module docstring.
 
@@ -137,32 +174,33 @@ def _dn_layer_kernel(
 
     # ======================= small operands =======================
     oh_sb = nl.ndarray((npg, n), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=oh_sb, src=oh)
+    nisa.dma_copy(dst=oh_sb, src=oh, **_X)
     oht_sb = nl.ndarray((n, npg), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=oht_sb, src=oh_t)
+    nisa.dma_copy(dst=oht_sb, src=oh_t, **_X)
     keep_sb = nl.ndarray((npg, 1), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=keep_sb, src=keep)
+    nisa.dma_copy(dst=keep_sb, src=keep, **_X)
     cw_bf = nl.ndarray((n, 4, _CH), dtype=bf16, buffer=nl.sbuf)
-    nisa.dma_copy(dst=cw_bf, src=conv_w.ap(pattern=[[0, n], [conv_dim, 4], [1, _CH]], offset=c * _CH))
+    nisa.dma_copy(dst=cw_bf, src=conv_w.ap(pattern=[[0, n], [conv_dim, 4], [1, _CH]], offset=c * _CH), **_X)
     alog_sb = nl.ndarray((n, _VH), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=alog_sb, src=a_log.ap(pattern=[[0, n], [1, _VH]], offset=c * _VH))
+    nisa.dma_copy(dst=alog_sb, src=a_log.ap(pattern=[[0, n], [1, _VH]], offset=c * _VH), **_X)
     dtb_sb = nl.ndarray((n, _VH), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=dtb_sb, src=dt_bias.ap(pattern=[[0, n], [1, _VH]], offset=c * _VH))
+    nisa.dma_copy(dst=dtb_sb, src=dt_bias.ap(pattern=[[0, n], [1, _VH]], offset=c * _VH), **_X)
     ln1 = nl.ndarray((n, H), dtype=bf16, buffer=nl.sbuf)
-    nisa.dma_copy(dst=ln1, src=ln1_w.ap(pattern=[[0, n], [1, H]], offset=0))
+    nisa.dma_copy(dst=ln1, src=ln1_w.ap(pattern=[[0, n], [1, H]], offset=0), **_X)
     ln2 = nl.ndarray((n, H), dtype=bf16, buffer=nl.sbuf)
-    nisa.dma_copy(dst=ln2, src=ln2_w.ap(pattern=[[0, n], [1, H]], offset=0))
+    nisa.dma_copy(dst=ln2, src=ln2_w.ap(pattern=[[0, n], [1, H]], offset=0), **_X)
     nw = nl.ndarray((n, _R), dtype=bf16, buffer=nl.sbuf)
-    nisa.dma_copy(dst=nw, src=norm_w.ap(pattern=[[0, n], [1, _R]], offset=0))
+    nisa.dma_copy(dst=nw, src=norm_w.ap(pattern=[[0, n], [1, _R]], offset=0), **_X)
 
     # ======================= input norm + projection =======================
     h_sb = nl.ndarray((n, H), dtype=h.dtype, buffer=nl.sbuf)
-    nisa.dma_copy(dst=h_sb, src=h)
+    nisa.dma_copy(dst=h_sb, src=h, **_X)
     xn = nl.ndarray((n, H), dtype=bf16, buffer=nl.sbuf)
     _rmsnorm(xn, h_sb, ln1, n, H, eps)
     xT = _transpose_rows(xn, n, H)
     proj = nl.ndarray((n, _BLOCK), dtype=bf16, buffer=nl.sbuf)
-    q = proj_stream(proj, xT, w_in, c * _BLOCK, _BLOCK)
+    ws = _WeightStream(nbuf)
+    ws.proj(proj, xT, w_in, c * _BLOCK, _BLOCK)
 
     # ======================= conv window of each page / request =======================
     win = nl.ndarray((npg, _TAPS * _CH), dtype=f32, buffer=nl.sbuf)
@@ -171,7 +209,7 @@ def _dn_layer_kernel(
             nisa.dma_copy(
                 dst=win[0:npg, t * _CH + col:t * _CH + col + nr * _R],
                 src=state_a.ap(pattern=[[rows * _R, npg], [1, nr * _R]],
-                               offset=(rows + t * conv_dim // _R + row0) * _R),
+                               offset=(rows + t * conv_dim // _R + row0) * _R), **_X,
             )
     prev = nl.ndarray((n, _TAPS * _CH), dtype=f32, buffer=nl.sbuf)
     _map_rows(prev, oh_sb, win, n, _TAPS * _CH)
@@ -207,7 +245,7 @@ def _dn_layer_kernel(
             r0 = t * conv_dim // _R + row0
             nisa.dma_copy(
                 dst=state_a.ap(pattern=[[rows * _R, npg], [1, nr * _R]], offset=(rows + r0) * _R),
-                src=newp[0:npg, t * _CH + col:t * _CH + col + nr * _R],
+                src=newp[0:npg, t * _CH + col:t * _CH + col + nr * _R], **_X,
             )
 
     # ======================= q, k, v, beta, e^g in page order -> scratch =======================
@@ -256,13 +294,13 @@ def _dn_layer_kernel(
         pg = nl.ndarray((npg, _VH * _R), dtype=f32, buffer=nl.sbuf)
         _map_rows(pg, oht_sb, src, npg, _VH * _R)
         t_hbm = nl.ndarray((npg, _VH * _R), dtype=f32, buffer=nl.private_hbm, name=f"scr_{name}")
-        nisa.dma_copy(dst=t_hbm, src=pg)
+        nisa.dma_copy(dst=t_hbm, src=pg, **_X)
         scr[name] = t_hbm
     egp = nl.ndarray((npg, _VH), dtype=f32, buffer=nl.sbuf)
     _map_rows(egp, oht_sb, eg, npg, _VH)
     nisa.tensor_scalar(dst=egp, data=egp, op0=nl.add, operand0=keep_sb)
     eg_hbm = nl.ndarray((npg, _VH), dtype=f32, buffer=nl.private_hbm, name="scr_eg")
-    nisa.dma_copy(dst=eg_hbm, src=egp)
+    nisa.dma_copy(dst=eg_hbm, src=egp, **_X)
 
     # ======================= recurrence (kernels/deltanet_decode.py) =======================
     S_sb = nl.ndarray((_R, nbh, _R), dtype=f32, buffer=nl.sbuf)
@@ -273,21 +311,21 @@ def _dn_layer_kernel(
             nisa.dma_copy(
                 dst=S_sb[k0:k1, b * _VH + j0:b * _VH + j1, 0:_R],
                 src=src_t.ap(pattern=[[_R, k1 - k0], [_R * _R, j1 - j0], [1, _R]],
-                             offset=((b + 1) * rows + row0) * _R),
+                             offset=((b + 1) * rows + row0) * _R), **_X,
             )
     F = _VH * _R
     qn = nl.ndarray((nbh, _R), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=qn, src=scr["q"].ap(pattern=[[_R, nbh], [1, _R]], offset=0))
+    nisa.dma_copy(dst=qn, src=scr["q"].ap(pattern=[[_R, nbh], [1, _R]], offset=0), **_X)
     kn = nl.ndarray((nbh, _R), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=kn, src=scr["k"].ap(pattern=[[_R, nbh], [1, _R]], offset=0))
+    nisa.dma_copy(dst=kn, src=scr["k"].ap(pattern=[[_R, nbh], [1, _R]], offset=0), **_X)
     v_row = nl.ndarray((1, nbh * _R), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=v_row, src=scr["v"].ap(pattern=[[0, 1], [1, nbh * _R]], offset=0))
+    nisa.dma_copy(dst=v_row, src=scr["v"].ap(pattern=[[0, 1], [1, nbh * _R]], offset=0), **_X)
     b_row = nl.ndarray((1, nbh * _R), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=b_row, src=scr["b"].ap(pattern=[[0, 1], [1, nbh * _R]], offset=0))
+    nisa.dma_copy(dst=b_row, src=scr["b"].ap(pattern=[[0, 1], [1, nbh * _R]], offset=0), **_X)
     k_row = nl.ndarray((1, nbh * _R), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=k_row, src=scr["k"].ap(pattern=[[0, 1], [1, nbh * _R]], offset=0))
+    nisa.dma_copy(dst=k_row, src=scr["k"].ap(pattern=[[0, 1], [1, nbh * _R]], offset=0), **_X)
     eg_rep = nl.ndarray((_R, nbh), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=eg_rep, src=eg_hbm.ap(pattern=[[0, _R], [1, nbh]], offset=0))
+    nisa.dma_copy(dst=eg_rep, src=eg_hbm.ap(pattern=[[0, _R], [1, nbh]], offset=0), **_X)
 
     qT_ps = nl.ndarray((_R, nbh), dtype=f32, buffer=nl.psum)
     nisa.nc_transpose(dst=qT_ps, data=qn)
@@ -352,14 +390,14 @@ def _dn_layer_kernel(
             nisa.dma_copy(
                 dst=dst_t.ap(pattern=[[_R, k1 - k0], [_R * _R, j1 - j0], [1, _R]],
                              offset=((b + 1) * rows + row0) * _R),
-                src=S_sb[k0:k1, b * _VH + j0:b * _VH + j1, 0:_R],
+                src=S_sb[k0:k1, b * _VH + j0:b * _VH + j1, 0:_R], **_X,
             )
 
     # ======================= core output -> request order, gated RMSNorm =======================
     o_hbm = nl.ndarray((npg, F), dtype=f32, buffer=nl.private_hbm, name="scr_o")
-    nisa.dma_copy(dst=o_hbm.ap(pattern=[[0, 1], [1, npg * F]], offset=0), src=o_row)
+    nisa.dma_copy(dst=o_hbm.ap(pattern=[[0, 1], [1, npg * F]], offset=0), src=o_row, **_X)
     o_pg = nl.ndarray((npg, F), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=o_pg, src=o_hbm)
+    nisa.dma_copy(dst=o_pg, src=o_hbm, **_X)
     core = nl.ndarray((n, F), dtype=f32, buffer=nl.sbuf)
     _map_rows(core, oh_sb, o_pg, n, F)
     zf = nl.ndarray((n, F), dtype=f32, buffer=nl.sbuf)
@@ -386,16 +424,16 @@ def _dn_layer_kernel(
     y_full = _swap_halves(y_half, c, F, n, "y", bf16)
     yT = _transpose_rows(y_full, n, VD)
     o_part = nl.ndarray((n, Hc), dtype=bf16, buffer=nl.sbuf)
-    q = proj_stream(o_part, yT, w_out, c * Hc, Hc, q0=q)
+    ws.proj(o_part, yT, w_out, c * Hc, Hc)
     mix = _all_reduce_cols(o_part, c, Hc, n, H, rg, "mix", bf16)
     h1 = nl.ndarray((n, H), dtype=bf16, buffer=nl.sbuf)
     nisa.tensor_tensor(dst=h1, data1=h_sb, data2=mix, op=nl.add)
 
     if debug == 1:  # h1, the residual after the mixer
-        nisa.dma_copy(dst=out[0:n, c * Hc:(c + 1) * Hc], src=h1[0:n, c * Hc:(c + 1) * Hc])
+        nisa.dma_copy(dst=out[0:n, c * Hc:(c + 1) * Hc], src=h1[0:n, c * Hc:(c + 1) * Hc], **_X)
         return out, state_a, state_b
     if debug == 2:  # y, the gated-norm output (value_dim columns)
-        nisa.dma_copy(dst=out[0:n, 0:VD], src=y_full)
+        nisa.dma_copy(dst=out[0:n, 0:VD], src=y_full, **_X)
         return out, state_a, state_b
 
     # ======================= MLP =======================
@@ -403,9 +441,9 @@ def _dn_layer_kernel(
     _rmsnorm(x2, h1, ln2, n, H, eps)
     x2T = _transpose_rows(x2, n, H)
     gate = nl.ndarray((n, Ic), dtype=bf16, buffer=nl.sbuf)
-    q = proj_stream(gate, x2T, w_gate, c * Ic, Ic, q0=q)
+    ws.proj(gate, x2T, w_gate, c * Ic, Ic)
     up = nl.ndarray((n, Ic), dtype=bf16, buffer=nl.sbuf)
-    q = proj_stream(up, x2T, w_up, c * Ic, Ic, q0=q)
+    ws.proj(up, x2T, w_up, c * Ic, Ic)
     sg = nl.ndarray((n, Ic), dtype=bf16, buffer=nl.sbuf)
     nisa.activation(dst=sg, op=nl.silu, data=gate)
     m_half = nl.ndarray((n, Ic), dtype=bf16, buffer=nl.sbuf)
@@ -413,11 +451,11 @@ def _dn_layer_kernel(
     m_full = _swap_halves(m_half, c, Ic, n, "m", bf16)
     mT = _transpose_rows(m_full, n, I)
     d_part = nl.ndarray((n, Hc), dtype=bf16, buffer=nl.sbuf)
-    proj_stream(d_part, mT, w_down, c * Hc, Hc, q0=q)
+    ws.proj(d_part, mT, w_down, c * Hc, Hc)
     mlp = _all_reduce_cols(d_part, c, Hc, n, H, rg, "mlp", bf16)
     h2 = nl.ndarray((n, Hc), dtype=bf16, buffer=nl.sbuf)
     nisa.tensor_tensor(dst=h2, data1=h1[0:n, c * Hc:(c + 1) * Hc], data2=mlp[0:n, c * Hc:(c + 1) * Hc], op=nl.add)
-    nisa.dma_copy(dst=out[0:n, c * Hc:(c + 1) * Hc], src=h2)
+    nisa.dma_copy(dst=out[0:n, c * Hc:(c + 1) * Hc], src=h2, **_X)
     return out, state_a, state_b
 
 
@@ -425,12 +463,12 @@ _wrapped = wrap_nki(_dn_layer_kernel)
 
 
 def dn_layer_step(h, ln1_w, ln2_w, w_in, conv_w, a_log, dt_bias, norm_w, w_out, w_gate, w_up, w_down,
-                  state_a, state_b, oh, keep, ranks: tuple, eps: float, vec_outer: bool = False, debug: int = 0):
+                  state_a, state_b, oh, keep, ranks: tuple, eps: float, vec_outer: bool = False, debug: int = 0, nbuf: int = 40):
     """Run one DeltaNet decoder layer of a decode step (see the module docstring). Returns h2 [n, H]."""
     out, _, _ = _wrapped[2](
         h=h.contiguous(), ln1_w=ln1_w, ln2_w=ln2_w, w_in=w_in, conv_w=conv_w, a_log=a_log, dt_bias=dt_bias,
         norm_w=norm_w, w_out=w_out, w_gate=w_gate, w_up=w_up, w_down=w_down, state_a=state_a, state_b=state_b,
         oh=oh.contiguous(), oh_t=oh.t().contiguous(), keep=keep.contiguous(), replica_groups=ranks,
-        eps=float(eps), vec_outer=int(vec_outer), debug=int(debug),
+        eps=float(eps), vec_outer=int(vec_outer), debug=int(debug), nbuf=int(nbuf),
     )
     return out
