@@ -64,6 +64,7 @@ from .flags import (
     ATTN_PREFILL_KERNEL,
     ATTN_SINGLE_SHOT,
     ATTN_DECODE_DYN,
+    ATTN_DYN_MIN_BATCH,
     PREFILL_PROJ_RS,
     SEQUENCE_PARALLEL,
     SPLIT_Q_GATE,
@@ -738,7 +739,7 @@ class Qwen3_5Attention(nn.Module):
         ):
             from .kernels.attn_decode import attn_decode
 
-            if ATTN_DECODE_DYN and block_size % 128 == 0:
+            if ATTN_DECODE_DYN and block_size % 128 == 0 and num_reqs >= ATTN_DYN_MIN_BATCH:
                 # pages in use only (kernels/attn_decode_dyn.py)
                 from .kernels.attn_decode_dyn import attn_decode_dyn as attn_decode
 

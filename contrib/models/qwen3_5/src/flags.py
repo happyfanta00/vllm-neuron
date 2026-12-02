@@ -123,6 +123,9 @@ PREFILL_PROJ_RS = os.environ.get("QWEN3_5_PREFILL_PROJ_RS", "0") == "1"
 # Decode attention over the pages in use only (kernels/attn_decode_dyn.py: a device loop with a
 # runtime page count and an online softmax) instead of every page of the block table.
 ATTN_DECODE_DYN = os.environ.get("QWEN3_5_ATTN_DYN", "0") == "1"
+# ... from this decode batch up: the device loop has ~40-50 us of fixed cost, so at TP8 it is
+# slower than attn_decode.py at batch 2 (105 vs 50 us) and even at batch 8, faster at 16 (170 vs 220).
+ATTN_DYN_MIN_BATCH = int(os.environ.get("QWEN3_5_ATTN_DYN_MIN_BATCH", "16"))
 
 # Chunk length of the prefill delta rule (a power of two dividing the bucket).
 DN_PREFILL_CHUNK = int(os.environ.get("QWEN3_5_DN_PREFILL_CHUNK", "64"))
@@ -173,6 +176,7 @@ __all__ = [
     "DN_ALIGNED_STATE",
     "PREFILL_PROJ_RS",
     "ATTN_DECODE_DYN",
+    "ATTN_DYN_MIN_BATCH",
     "DN_PREFILL_KERNEL",
     "SEQUENCE_PARALLEL",
     "nki_delta_rule_enabled",
