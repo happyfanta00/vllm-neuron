@@ -63,6 +63,7 @@ from .flags import (
     ATTN_DECODE_KERNEL,
     ATTN_PREFILL_KERNEL,
     ATTN_SINGLE_SHOT,
+    ATTN_DECODE_DYN,
     PREFILL_PROJ_RS,
     SEQUENCE_PARALLEL,
     SPLIT_Q_GATE,
@@ -736,6 +737,10 @@ class Qwen3_5Attention(nn.Module):
             and _can_run_kernel(blocks)
         ):
             from .kernels.attn_decode import attn_decode
+
+            if ATTN_DECODE_DYN and block_size % 128 == 0:
+                # pages in use only (kernels/attn_decode_dyn.py)
+                from .kernels.attn_decode_dyn import attn_decode_dyn as attn_decode
 
             # q [heads, reqs, dim] -> [reqs, heads, dim]; k, v [1, reqs, dim] -> [reqs, dim]
             attn_output = attn_decode(
