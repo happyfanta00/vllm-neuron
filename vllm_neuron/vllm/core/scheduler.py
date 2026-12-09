@@ -8,6 +8,7 @@ bucket-aware admission control.
 """
 
 import logging
+import os
 import time
 from collections import deque
 from enum import Enum, auto
@@ -369,6 +370,18 @@ class NeuronScheduler(Scheduler):
         self._max_kv_concurrent = (
             max_concurrent if max_concurrent > 0 else self.max_num_seqs
         )
+        # VLLM_NEURON_MAX_KV_CONCURRENT overrides the worst-case cap above, which assumes every
+        # request fills max_model_len with no prefix-cache sharing. Block allocation still
+        # bounds what actually runs. (Ported from 2cf7e3e.)
+        _override = os.environ.get("VLLM_NEURON_MAX_KV_CONCURRENT")
+        if _override:
+            logger.warning(
+                "VLLM_NEURON_MAX_KV_CONCURRENT=%s overrides the worst-case KV concurrency cap %d.",
+                _override,
+                self._max_kv_concurrent,
+            )
+            self._max_kv_concurrent = int(_override)
+            max_concurrent = self._max_kv_concurrent
 
         # A prefill step hides the running decodes from the base scheduler. When
         # the base scheduler then cannot allocate KV blocks for the prefill, the
