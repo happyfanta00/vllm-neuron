@@ -8,6 +8,7 @@ bucket-aware admission control.
 """
 
 import logging
+import time
 from collections import deque
 from enum import Enum, auto
 from typing import TYPE_CHECKING
@@ -317,8 +318,10 @@ class NeuronScheduler(Scheduler):
                 self.num_batched_tokens_buckets,
             )
 
-        # Prefill batch size limit (currently 1, may expand in future)
-        self.max_prefills_per_batch: int = 1
+        # Prefill batch size limit (1 unless VLLM_NEURON_MULTI_PREFILL, see multi_prefill)
+        from vllm_neuron.vllm import multi_prefill
+
+        self.max_prefills_per_batch: int = multi_prefill.MAX_PREFILLS
 
         # Parse num_seqs_buckets for decode batch size buckets
         if "num_seqs_buckets" in neuron_config:
@@ -1521,6 +1524,47 @@ class NeuronScheduler(Scheduler):
             return True  # No buckets configured, allow all
         return num_tokens <= self.num_batched_tokens_buckets[-1]
 
+    def _hold_for_prefill_batch(self, request: Request) -> bool:
+        """Batching delay (``multi_prefill.WAIT_S``): hold the first prefill of an idle engine
+        while fewer batchable prompts than a full prefill batch wait and it arrived only
+        just now, so the rest of a burst can join its step."""
+        from vllm_neuron.vllm import multi_prefill
+
+        if multi_prefill.WAIT_S <= 0 or self.max_prefills_per_batch < 2:
+            return False
+        if self.running and not multi_prefill.WAIT_RUNNING:
+            return False
+        full = self.max_prefills_per_batch
+        if multi_prefill.WAIT_ALL and not self.running:
+            full = max(full, self.max_num_running_reqs)
+        if len(self.holdback_queue) >= full:
+            return False
+        if request.num_computed_tokens != 0 or (
+            self._calculate_padded_count(request.num_prompt_tokens) != multi_prefill.SEQ_BUCKET
+        ):
+            return False
+        return time.time() - request.arrival_time < multi_prefill.WAIT_S
+
+    def _can_join_prefill_batch(self, request: Request) -> bool:
+        """Whether ``request`` may be a further prefill of this step's batch.
+
+        Every prefill of a batched step must pad to the per-sequence bucket the
+        batched graph was compiled for, start from token 0 and fit in the step
+        whole; the batching policy is in ``multi_prefill``.
+        """
+        from vllm_neuron.vllm import multi_prefill
+
+        seq = multi_prefill.SEQ_BUCKET
+        for req in list(self.waiting) + [request]:
+            n = req.num_prompt_tokens
+            if req.num_computed_tokens != 0 or self._calculate_padded_count(n) != seq:
+                return False
+        if len(self.running) < multi_prefill.MIN_RUNNING:
+            return False
+        if len(self.waiting) + len(self.holdback_queue) > multi_prefill.MAX_WAITING:
+            return False
+        return True
+
     def _calculate_padded_count(self, token_count: int) -> int:
         """Calculate padded token count using bucket list.
 
@@ -1567,6 +1611,10 @@ class NeuronScheduler(Scheduler):
 
         # Check prefill batch capacity (only 1 prefill at a time)
         if len(self.waiting) >= self.max_prefills_per_batch:
+            return False
+        if self.waiting and not self._can_join_prefill_batch(request):
+            return False
+        if not self.waiting and self._hold_for_prefill_batch(request):
             return False
 
         # The KV cache stopped the last prefill. Let the running requests free

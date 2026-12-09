@@ -548,6 +548,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         is real iff ``positions[i] - positions[0] == i``. Pads get zero q/k/v and
         no-op gates, so the final state is the state after the last real token.
         """
+        nseq = meta["block_table_tensor"].shape[0]
+        if nseq > 1:
+            return self._forward_prefill_multi(hidden_states, positions, meta, nseq)
         num_tokens = hidden_states.shape[0]
         token_idx = torch.arange(num_tokens, device=positions.device, dtype=positions.dtype)
         is_real = (positions - positions[0]) == token_idx
@@ -601,6 +604,48 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         core = self._gated_norm(core.reshape(num_tokens, self.num_v_heads, self.head_v_dim), z)
         return core @ self.out_proj_weight
+
+    def _forward_prefill_multi(self, hidden_states, positions, meta, nseq) -> torch.Tensor:
+        """``forward_prefill`` for ``nseq`` whole prompts in one step (multi_prefill): prompt
+        ``i`` owns tokens ``[i * per, (i + 1) * per)``, padded at its end. The projections run
+        once over all tokens; the conv, the delta rule and the state hand-over per prompt, each
+        exactly as ``forward_prefill`` does for one prompt."""
+        num_tokens = hidden_states.shape[0]
+        per = num_tokens // nseq
+        assert per * nseq == num_tokens
+        offsets = meta.get("recurrent_state_prefill_checkpoint_offsets")
+        assert offsets is None, "multi-prompt prefill does not keep prefix-cache checkpoints"
+        qkv_all, z_all, b_all, a_all = self._project(hidden_states)
+        conv_prev_all, state_all = self._read_states(meta)  # [n, K-1, C], [n, H, Dk, Dv]
+        token_idx = torch.arange(per, device=positions.device, dtype=positions.dtype)
+        window = self.conv_kernel_size - 1
+        outs, convs, finals = [], [], []
+        for i in range(nseq):
+            lo, hi = i * per, (i + 1) * per
+            pos = positions[lo:hi]
+            is_real = (pos - pos[0]) == token_idx
+            real = is_real.to(torch.float32).unsqueeze(-1)
+            qkv = qkv_all[lo:hi] * real.to(qkv_all.dtype)
+            conv_prev = conv_prev_all[i : i + 1].to(qkv.dtype)
+            mixed = self._conv(qkv.t().unsqueeze(0), conv_prev.transpose(1, 2))[0].t()
+            q, k, v = self._split_heads(mixed, (1, per))
+            beta, g = self._gates(b_all[lo:hi], a_all[lo:hi])
+            beta, g = (beta * real).unsqueeze(0), (g * real).unsqueeze(0)
+            state = state_all[i : i + 1]
+            if self.gdn_mask_pack is not None and gdn_prefill_reject_reason(q, v) is None:
+                core, new_state = gdn_prefill(q, k, v, g, beta, state, self.gdn_mask_pack)
+            else:
+                q, k = repeat_gdn_key_heads(q, k, self.num_v_heads)
+                core, new_state = chunked_gated_delta_rule(
+                    q, k, v, g, beta, initial_state=state, chunk_size=_TORCH_CHUNK
+                )
+            ones = torch.ones(window, dtype=is_real.dtype, device=is_real.device)
+            rows_in = torch.cat([conv_prev[0], qkv], dim=0)
+            convs.append(self._tail_rows(rows_in, torch.cat([ones, is_real]), window))
+            finals.append(new_state.reshape(self.num_v_heads, self.head_k_dim, self.head_v_dim))
+            outs.append(self._gated_norm(core.reshape(per, self.num_v_heads, self.head_v_dim), z_all[lo:hi]))
+        self._write_states(meta, torch.stack(convs), torch.stack(finals))
+        return torch.cat(outs, dim=0) @ self.out_proj_weight
 
     def _forward_decode_v6p(self, hidden_states, meta, rows) -> torch.Tensor:
         """``forward_decode`` with the recurrence in ``kernels/deltanet_decode_v6p.py``: the

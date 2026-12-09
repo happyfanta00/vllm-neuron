@@ -56,7 +56,7 @@ from vllm_neuron.utils.weight_loader import (
     with_rank_override,
 )
 
-from .agent_flags import ATTN_PREFILL_KERNEL, ATTN_DECODE_B, DECODE_BACKEND_OPTS, NORM_DEFER, TAIL_GATHER
+from .agent_flags import PREFILL_MLP_TP4_MULTI, ATTN_PREFILL_KERNEL, ATTN_DECODE_B, DECODE_BACKEND_OPTS, NORM_DEFER, TAIL_GATHER
 from .config import Qwen3_5Config, Qwen3_5TextConfig
 from .deltanet import Qwen3_5GatedDeltaNet
 from .moe import Qwen3_5SparseMoeBlock
@@ -586,6 +586,8 @@ class Qwen3_5Attention(nn.Module):
                 output = self.tp_group.reduce_scatter(output, dim=0)
             return output.contiguous()
 
+        if metadata["block_table_tensor"].shape[0] != 1:
+            raise NotImplementedError("multi-prompt prefill needs QWEN3_5_ATTN_PREFILL_KERNEL=1")
         k = k.repeat_interleave(self.num_kv_groups, dim=0)
         v = v.repeat_interleave(self.num_kv_groups, dim=0)
 
@@ -1135,6 +1137,24 @@ class Qwen3_5Attention(nn.Module):
         return output
 
 
+# Number of prompts of the prefill being traced (set by Qwen3_5TextModel.forward).
+_TRACE_NSEQ = [1]
+_TP4_GROUP = None
+
+
+def _tp4_group():
+    """TP sub-groups of 4 consecutive ranks (one per device of a TP8 slot), created once."""
+    global _TP4_GROUP
+    if _TP4_GROUP is None:
+        from vllm.distributed import get_world_group
+        from vllm_neuron.parallel.neuron_parallel_state import init_model_parallel_group
+
+        world = get_world_group()
+        groups = [list(range(i, i + 4)) for i in range(0, world.world_size, 4)]
+        _TP4_GROUP = init_model_parallel_group(groups, world.local_rank, "gloo", group_name="qwen35_mlp_tp4")
+    return _TP4_GROUP
+
+
 class Qwen3_5MLP(nn.Module):
     """Dense SwiGLU MLP with the intermediate dim TP-sharded."""
 
@@ -1179,11 +1199,32 @@ class Qwen3_5MLP(nn.Module):
                 is_storage_transposed=True,
             ),
         )
+        self.build_tp4(config)
+
+    def build_tp4(self, config) -> None:
+        """PREFILL_MLP_TP4_MULTI: TP4-sharded copies of the MLP weights."""
+        self.tp4 = None
+        if not (PREFILL_MLP_TP4_MULTI and self.world_size == 8):
+            return
+        self.tp4 = _tp4_group()
+        hidden, inter4 = config.hidden_size, config.intermediate_size // 4
+        self.gate_proj_weight_p4 = nn.Parameter(torch.empty(hidden, inter4, dtype=self.dtype))
+        self.up_proj_weight_p4 = nn.Parameter(torch.empty(hidden, inter4, dtype=self.dtype))
+        self.down_proj_weight_p4 = nn.Parameter(torch.empty(inter4, hidden, dtype=self.dtype))
+        for param in (self.gate_proj_weight_p4, self.up_proj_weight_p4):
+            set_weight_loader(param, sharding_weight_loader(
+                shard_dim=1, shard_size=inter4, num_shards=4, is_storage_transposed=True))
+        set_weight_loader(self.down_proj_weight_p4, sharding_weight_loader(
+            shard_dim=0, shard_size=inter4, num_shards=4, is_storage_transposed=True))
 
     def forward(
         self, hidden_states: torch.Tensor, is_prefill: bool, rscale: torch.Tensor | None = None
     ) -> torch.Tensor:
         hidden_states = hidden_states.to(self.dtype)
+        if is_prefill and getattr(self, "tp4", None) is not None and _TRACE_NSEQ[0] > 1:
+            x = self.tp4.all_gather(hidden_states, dim=0)  # this device's tokens
+            act = F.silu(x @ self.gate_proj_weight_p4) * (x @ self.up_proj_weight_p4)
+            return self.tp4.reduce_scatter(act @ self.down_proj_weight_p4, dim=0).contiguous()
         if is_prefill and self.world_size > 1:
             hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
 
@@ -1317,6 +1358,7 @@ class Qwen3_5TextModel(nn.Module):
             > attn_metadata[first]["decode_token_threshold"]
         )
 
+        _TRACE_NSEQ[0] = attn_metadata[first]["block_table_tensor"].shape[0] if is_prefill else 1
         hidden_states = self.embed_tokens(
             input_ids, scatter_tokens=is_prefill, rank=rank
         )
@@ -1679,6 +1721,9 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
                     f"{name}_weight": f"{name}.weight"
                     for name in ("gate_proj", "up_proj", "down_proj")
                 }
+            if getattr(layer.mlp, "tp4", None) is not None:
+                for nm in ("gate", "up", "down"):
+                    mlp[f"{nm}_proj_weight_p4"] = f"{nm}_proj.weight"
             for ours_name, hf_name in mlp.items():
                 mappings[f"{ours}.mlp.{ours_name}"] = f"{hf}.mlp.{hf_name}"
 

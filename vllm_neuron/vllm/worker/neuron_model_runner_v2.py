@@ -6787,12 +6787,31 @@ class NeuronModelRunnerV2:
                     "V2 prefill step carries jump-forward tokens; the scheduler "
                     "attaches them to decode steps only."
                 )
-            if num_active != 1:
+            from vllm_neuron.vllm import multi_prefill
+
+            multi_rows = num_active > 1 and multi_prefill.enabled()
+            if multi_rows:
+                # Several whole prompts in one step (multi_prefill): row r owns
+                # tokens [r * SEQ, (r + 1) * SEQ) of an n-row graph.
+                seq = multi_prefill.SEQ_BUCKET
+                if not (
+                    num_active <= multi_prefill.MAX_PREFILLS
+                    and (num_computed == 0).all()
+                    and (query_lens <= seq).all()
+                    and (num_computed + query_lens == prefill_lens_active).all()
+                ):
+                    raise RuntimeError(
+                        "multi-prefill step needs whole prompts of at most "
+                        f"{seq} tokens: num_computed {num_computed.tolist()}, "
+                        f"query_lens {query_lens.tolist()}, prefill_len "
+                        f"{prefill_lens_active.tolist()}"
+                    )
+            elif num_active != 1:
                 raise RuntimeError(
                     "V2 prefill requires exactly one active request row per "
                     f"scheduler step; got {num_active}"
                 )
-            assert int(num_computed[0] + query_lens[0]) <= int(
+            assert multi_rows or int(num_computed[0] + query_lens[0]) <= int(
                 prefill_lens_active[0]
             ), (
                 f"prefill overshoots prefill_len: num_computed {int(num_computed[0])} + query_len "
@@ -6809,6 +6828,15 @@ class NeuronModelRunnerV2:
                 "total_num_scheduled_tokens",
             )
             row_bucket = 1
+            if multi_rows:
+                token_bucket = num_active * multi_prefill.SEQ_BUCKET
+                row_bucket = num_active
+            elif multi_prefill.reqs_for_bucket(token_bucket) > 1:
+                raise RuntimeError(
+                    f"a one-prompt prefill of {int(query_lens[0])} tokens selected the "
+                    f"{token_bucket}-token bucket, which multi_prefill compiles as a "
+                    f"{multi_prefill.reqs_for_bucket(token_bucket)}-row graph"
+                )
             kv_segment_size = self.kv_segment_size
             # V2 adds a resumed request to scheduled_new_reqs. A new prefill row
             # thus starts at a prefix-cache or KV-connector hit.
@@ -7025,6 +7053,9 @@ class NeuronModelRunnerV2:
     ) -> NeuronModelInput:
         """Pad host vectors and assemble a fixed-shape model input.
 
+        A prefill with several rows (multi_prefill) lays row ``r`` out at tokens
+        ``[r * SEQ, r * SEQ + query_len)`` of the token bucket.
+
         Share this assembly and upload path between real execution and
         synthetic warmup. Keep slot-keyed operands at the request-state row
         count and size token- and row-oriented operands to the selected graph
@@ -7098,6 +7129,16 @@ class NeuronModelRunnerV2:
         # chunked windows uniformly.
         positions_flat, req_indices = build_flat_positions(num_computed, query_lens)
         total_scored = positions_flat.shape[0]
+        # Flat token -> padded token index (identity unless a multi-row prefill).
+        row_stride = token_bucket // row_bucket if (is_prefill and row_bucket > 1) else 0
+        if row_stride:
+            assert (query_lens <= row_stride).all() and row_stride * row_bucket == token_bucket
+            row_starts = np.cumsum(query_lens) - query_lens
+            dest = req_indices * row_stride + (
+                np.arange(total_scored, dtype=np.int64) - row_starts[req_indices]
+            )
+        else:
+            dest = np.arange(total_scored, dtype=np.int64)
         # Token capacity is the flavor's own width (P prefill / B decode) -- NOT P for decode, since a
         # valid config can have B > P (e.g. a small chunked-prefill max_num_batched_tokens with a large
         # max_num_seqs), and a full decode batch has total_scored == B.
@@ -7257,11 +7298,11 @@ class NeuronModelRunnerV2:
 
         # Pad positions + slot mapping to the fixed token width (pad positions 0, pad slot NULL_BLOCK_ID).
         positions = np.zeros(padded_num_tokens, dtype=np.int32)
-        positions[:total_scored] = positions_flat
+        positions[dest] = positions_flat
         slot_mappings: list[np.ndarray] = []
         for flat in slot_mappings_flat:
             padded = np.full(padded_num_tokens, NULL_BLOCK_ID, dtype=np.int64)
-            padded[:total_scored] = flat
+            padded[dest] = flat
             slot_mappings.append(padded)
         slot_mapping = slot_mappings[self._primary_attention_group()]
 
@@ -7386,6 +7427,11 @@ class NeuronModelRunnerV2:
                 self.max_model_len,
                 token_bucket,
             )
+            if row_stride:
+                li, vm = linear_idx[:total_scored].copy(), input_valid_mask_np[:total_scored].copy()
+                linear_idx[:] = 0
+                input_valid_mask_np[:] = False
+                linear_idx[dest], input_valid_mask_np[dest] = li, vm
         else:
             linear_idx = None
             input_valid_mask_np = np.zeros(row_bucket, dtype=bool)
@@ -7394,7 +7440,10 @@ class NeuronModelRunnerV2:
         # sampling_positions [R] (row -> FLAT hidden-token row): decode is row-aligned arange(B);
         # prefill (R=1) is the single request's last scored token in the flat [P] layout.
         sampling_positions = np.zeros(num_sample_rows, dtype=np.int64)
-        if is_prefill:
+        if is_prefill and row_stride:
+            sampling_positions[:] = np.arange(row_bucket, dtype=np.int64) * row_stride
+            sampling_positions[:num_active] += query_lens - 1
+        elif is_prefill:
             sampling_positions[0] = max(total_scored - 1, 0)
         elif spec_width:
             # A verify step samples at every token of every row.
@@ -7408,7 +7457,12 @@ class NeuronModelRunnerV2:
 
         # A non-final chunked-prefill row advances its count but discards its
         # sampled token; decode padding rows do not produce output.
-        if is_prefill:
+        if is_prefill and row_stride:
+            valid_rows = tuple(
+                bool(r < num_active and num_computed[r] + query_lens[r] >= prefill_lens_active[r])
+                for r in range(row_bucket)
+            )
+        elif is_prefill:
             final_chunk = num_active == 1 and (
                 int(num_computed[0] + query_lens[0]) >= int(prefill_lens_active[0])
             )
@@ -7488,12 +7542,14 @@ class NeuronModelRunnerV2:
                 else [None] * num_active
             )
             if self._rope_state is not None:
-                rotary_position_ids = _to_dev(
-                    self._rope_state.prepare_positions(
-                        positions_flat, req_indices, row_req_ids, padded_num_tokens
-                    ),
-                    "rotary_position_ids",
+                rope = self._rope_state.prepare_positions(
+                    positions_flat, req_indices, row_req_ids, padded_num_tokens
                 )
+                if row_stride:
+                    flat_rope = np.array(rope)[..., :total_scored].copy()
+                    rope = np.zeros_like(np.array(rope))
+                    rope[..., dest] = flat_rope
+                rotary_position_ids = _to_dev(rope, "rotary_position_ids")
             if is_prefill and self._encoder_runner is not None:
                 # One graph signature for every prefill bucket: a window
                 # without multimodal tokens still passes the operands, with
@@ -7717,6 +7773,28 @@ class NeuronModelRunnerV2:
             bucket_size = self.prefill_token_capacity
         if kv_segment_size is None:
             kv_segment_size = self.kv_segment_size
+        from vllm_neuron.vllm import multi_prefill
+
+        nrows = multi_prefill.reqs_for_bucket(bucket_size)
+        if nrows > 1:
+            # An n-row multi-prefill graph: n whole prompts of SEQ tokens.
+            idx_mapping_np = np.arange(nrows, dtype=np.int32)
+            per = np.full(nrows, bucket_size // nrows, dtype=np.int64)
+            num_kv_blocks = (
+                self._kv_cache_config.num_blocks if self._kv_cache_config is not None else None
+            )
+            with self.request_state.synthetic_block_rows(idx_mapping_np, num_kv_blocks):
+                return self._assemble_model_input(
+                    idx_mapping_np=idx_mapping_np,
+                    num_computed=np.zeros(nrows, dtype=np.int64),
+                    query_lens=per,
+                    prefill_lens_active=per.copy(),
+                    is_prefill=True,
+                    token_bucket=bucket_size,
+                    row_bucket=nrows,
+                    kv_segment_size=kv_segment_size,
+                    device=device,
+                )
         idx_mapping_np = np.zeros(1, dtype=np.int32)
         num_computed = np.zeros(1, dtype=np.int64)
         query_lens = np.array([bucket_size], dtype=np.int64)

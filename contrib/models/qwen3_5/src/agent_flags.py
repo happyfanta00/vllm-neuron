@@ -25,3 +25,6 @@ DN_DECODE_V6P = os.environ.get("QWEN3_5_DN_DECODE_V6P", "0") == "1"
 TAIL_GATHER = os.environ.get("QWEN3_5_TAIL_GATHER", "")
 # Single-shot prefill attention on nkilib's attention_cte (Agent1; head_dim 256, one KV head per rank).
 ATTN_PREFILL_KERNEL = os.environ.get("QWEN3_5_ATTN_PREFILL_KERNEL", "0") == "1"
+# Prefill MLP of a multi-prompt prefill step on the device-local TP4 groups (a second, TP4-sharded
+# copy of the MLP weights; each device runs the MLP of its own tokens): "multi".
+PREFILL_MLP_TP4_MULTI = os.environ.get("QWEN3_5_PREFILL_MLP_TP4", "") == "multi"
