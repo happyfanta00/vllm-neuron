@@ -56,6 +56,7 @@ from vllm_neuron.utils.weight_loader import (
     with_rank_override,
 )
 
+from .agent_flags import ATTN_PREFILL_KERNEL, ATTN_DECODE_B, DECODE_BACKEND_OPTS, NORM_DEFER, TAIL_GATHER
 from .config import Qwen3_5Config, Qwen3_5TextConfig
 from .deltanet import Qwen3_5GatedDeltaNet
 from .moe import Qwen3_5SparseMoeBlock
@@ -106,6 +107,19 @@ def _segmented_cte():
     return wrap_nki(nki.jit()(attention_segmented_cte))
 
 
+def _attention_cte(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Causal prefill attention on nkilib's ``attention_cte``: ``q`` ``[heads, T, d]``
+    (already scaled), ``k``/``v`` ``[kv_heads, T, d]`` -> ``[heads, T, d]``. float32
+    scores and softmax, bf16 probabilities for the value product (as the torch path)."""
+    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+    from vllm_neuron.functional.attention.attention_cte import jitted_attention_cte
+
+    return wrap_nki(jitted_attention_cte)[2](
+        q=q, k=k, v=v, scale=1.0, causal_mask=True, tp_q=True, tp_k=True, tp_out=False,
+        cache_softmax=False, softmax_dtype=torch.float32,
+    )
+
+
 def _cache_dtype() -> str:
     """vLLM's ``--kv-cache-dtype`` (``auto`` outside an engine)."""
     try:
@@ -135,6 +149,15 @@ class Qwen3_5RMSNorm(nn.Module):
         variance = hidden_states.pow(2).mean(-1, keepdim=True)
         hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
         return (hidden_states * (1.0 + self.weight.float())).to(input_dtype)
+
+    def forward_deferred(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(x * (1 + weight), 1/rms(x))``: ``forward(x) == first * second`` up to rounding.
+        The first factor does not wait for the mean-square reduction (NORM_DEFER)."""
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.float()
+        scaled = (hidden_states * (1.0 + self.weight.float())).to(input_dtype)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        return scaled, torch.rsqrt(variance + self.variance_epsilon)
 
     def scale(self) -> torch.Tensor:
         """``1 + weight``, the multiplier of a plain RMSNorm, in the weight dtype."""
@@ -535,6 +558,34 @@ class Qwen3_5Attention(nn.Module):
 
         self._write_kv(k, v, metadata)
 
+        from vllm_neuron.utils.neuron_utils import can_run_kernel
+
+        if (
+            ATTN_PREFILL_KERNEL
+            and self.num_kv_heads_per_rank == 1
+            and tokens % 128 == 0
+            and self.head_dim <= 512
+            and can_run_kernel(q)
+        ):
+            # Several whole prompts in one step (multi-prefill): one causal attention each.
+            nseq = metadata["block_table_tensor"].shape[0]
+            per = tokens // nseq
+            qs_ = q * self.scaling
+            if nseq > 1:
+                assert tokens % (nseq * 128) == 0
+                attn_output = torch.cat(
+                    [_attention_cte(qs_[:, i * per : (i + 1) * per], k[:, i * per : (i + 1) * per],
+                                    v[:, i * per : (i + 1) * per]) for i in range(nseq)],
+                    dim=1,
+                )
+            else:
+                attn_output = _attention_cte(qs_, k, v)  # [heads, T, dim]
+            attn_output = attn_output.transpose(0, 1).reshape(tokens, self.q_size)
+            output = self._finish(attn_output, gate)
+            if self.world_size > 1:
+                output = self.tp_group.reduce_scatter(output, dim=0)
+            return output.contiguous()
+
         k = k.repeat_interleave(self.num_kv_groups, dim=0)
         v = v.repeat_interleave(self.num_kv_groups, dim=0)
 
@@ -897,6 +948,60 @@ class Qwen3_5Attention(nn.Module):
             self.tp_group.all_reduce(output)
         return output
 
+    def _use_decode_b(self, hidden_states, block_table, block_size: int) -> bool:
+        """Whether decode attention runs on ``kernels/attn_decode_b.py`` (ATTN_DECODE_B)."""
+        from vllm_neuron.utils.neuron_utils import can_run_kernel
+
+        return (
+            ATTN_DECODE_B
+            and self.k_cache is not None
+            and self.k_cache.dtype != _FP8_KV
+            and self.num_kv_heads_per_rank == 1
+            and self.q_replicas == 1
+            and self.head_dim % 128 == 0
+            and block_size % 128 == 0
+            and hidden_states.shape[0] == block_table.shape[0]
+            # the kernel holds every request's whole context in SBUF
+            and block_table.shape[1] * block_size <= 4096
+            and can_run_kernel(hidden_states)
+        )
+
+    def _forward_decode_b(self, hidden_states, positions, position_embeddings, metadata):
+        """Decode attention on attn_decode_b: projections in torch from the fused decode
+        weights (``qkv_proj_weight`` = [q | k | v], ``gate_proj_weight``), this step's K/V
+        written to the cache first, then the kernel reads positions ``<= pos``."""
+        from .kernels.attn_decode_b import attn_decode_b
+
+        block_table = metadata["block_table_tensor"]
+        num_reqs = block_table.shape[0]
+        tokens = hidden_states.shape[0]
+        hidden_states = hidden_states.to(self.dtype)
+        cos, sin = position_embeddings
+        qkv = hidden_states @ self.qkv_proj_weight
+        gate = hidden_states @ self.gate_proj_weight
+        q = qkv[:, : self.q_size].reshape(tokens, self.num_heads_per_rank, self.head_dim)
+        k = qkv[:, self.q_size : self.q_size + self.kv_size].reshape(tokens, 1, self.head_dim)
+        v = qkv[:, self.q_size + self.kv_size :].reshape(tokens, 1, self.head_dim).transpose(0, 1)
+        q = apply_partial_rotary(self.q_norm(q).transpose(0, 1), cos, sin)
+        k = apply_partial_rotary(self.k_norm(k).transpose(0, 1), cos, sin)
+        self._write_kv(k, v, metadata)
+        num_blocks, block_size = self.k_cache.shape[0], self.k_cache.shape[2]
+        live_rows = (metadata["slot_mapping"].view(num_reqs, -1)[:, 0] > 0).view(-1, 1)
+        bt = block_table.to(torch.long)
+        blocks = torch.where(live_rows & (bt > 0) & (bt < num_blocks), bt, torch.zeros_like(bt))
+        attn_output = attn_decode_b(
+            q.transpose(0, 1),
+            self.k_cache.reshape(num_blocks, block_size, self.head_dim),
+            self.v_cache.reshape(num_blocks, block_size, self.head_dim),
+            blocks,
+            positions,
+            self.scaling,
+        ).reshape(num_reqs, self.q_size)
+        output = self._finish(attn_output, gate)
+        if self.world_size > 1:
+            self.tp_group.all_reduce(output)
+        return output
+
     def forward_decode(
         self,
         hidden_states: torch.Tensor,
@@ -906,6 +1011,8 @@ class Qwen3_5Attention(nn.Module):
     ) -> torch.Tensor:
         block_table = metadata["block_table_tensor"]
         num_reqs = block_table.shape[0]
+        if self._use_decode_b(hidden_states, block_table, metadata["block_size"]):
+            return self._forward_decode_b(hidden_states, positions, position_embeddings, metadata)
         if self._use_decode_kernel(hidden_states, block_table, metadata["block_size"]):
             return self._forward_decode_kernel(
                 hidden_states, positions, position_embeddings, metadata
@@ -1073,15 +1180,23 @@ class Qwen3_5MLP(nn.Module):
             ),
         )
 
-    def forward(self, hidden_states: torch.Tensor, is_prefill: bool) -> torch.Tensor:
+    def forward(
+        self, hidden_states: torch.Tensor, is_prefill: bool, rscale: torch.Tensor | None = None
+    ) -> torch.Tensor:
         hidden_states = hidden_states.to(self.dtype)
         if is_prefill and self.world_size > 1:
             hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
 
-        out = (
-            F.silu(hidden_states @ self.gate_proj_weight)
-            * (hidden_states @ self.up_proj_weight)
-        ) @ self.down_proj_weight
+        if rscale is not None:
+            # deferred RMSNorm scale (NORM_DEFER): rows of both projections times 1/rms
+            gate = ((hidden_states @ self.gate_proj_weight).float() * rscale).to(self.dtype)
+            up = ((hidden_states @ self.up_proj_weight).float() * rscale).to(self.dtype)
+            out = (F.silu(gate) * up) @ self.down_proj_weight
+        else:
+            out = (
+                F.silu(hidden_states @ self.gate_proj_weight)
+                * (hidden_states @ self.up_proj_weight)
+            ) @ self.down_proj_weight
 
         if self.world_size > 1:
             if is_prefill:
@@ -1145,6 +1260,9 @@ class Qwen3_5DecoderLayer(nn.Module):
                 positions=positions,
                 rank=rank,
             )
+        elif is_decode and NORM_DEFER in ("mlp", "all"):
+            hidden_states, rscale = self.post_attention_layernorm.forward_deferred(hidden_states)
+            hidden_states = self.mlp(hidden_states, is_prefill=False, rscale=rscale)
         else:
             hidden_states = self.post_attention_layernorm(hidden_states)
             hidden_states = self.mlp(hidden_states, is_prefill=not is_decode)
@@ -1523,6 +1641,8 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
                 if not opts:
                     continue
                 arg = self._HLO2TENSORIZER_PREFIX + " ".join(opts)
+            if arg.startswith("--internal-backend-options=") and DECODE_BACKEND_OPTS:
+                arg = arg + " " + DECODE_BACKEND_OPTS
             args.append(arg)
         return with_optimization_level(args, 3)
 
@@ -1653,10 +1773,16 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
 
         self.load_state_dict(rank_sharded, strict=False, assign=True)
         self._bind_gdn_mask_pack(device)
+        for layer in self.language_model.layers:
+            if layer.is_linear_attention:
+                layer.linear_attn.build_decode_weights()
 
     def load_weights_lite(self, checkpoint_path, device, cache_dir) -> None:
         """CPU compile (meta weights): give the prefill kernel its constant mask."""
         self._bind_gdn_mask_pack(device)
+        for layer in self.language_model.layers:
+            if layer.is_linear_attention:
+                layer.linear_attn.build_decode_weights()
 
     def _kv_scale_tensors(self, checkpoint_path: str, device) -> dict[str, torch.Tensor]:
         """``{name: [q_k, q_v, d_k, d_v]}`` of each attention layer with an FP8 KV cache."""

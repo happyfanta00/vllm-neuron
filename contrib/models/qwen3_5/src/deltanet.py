@@ -49,7 +49,13 @@ from vllm_neuron.utils.weight_loader import (
     sharding_weight_loader,
 )
 
+from .agent_flags import DN_DECODE_V6P, DN_QKVZ_FUSED
 from .config import Qwen3_5TextConfig
+
+def l2norm_f32(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """``x / ||x||`` over the last dim (``gated_delta_net.l2norm``)."""
+    return x * torch.rsqrt((x * x).sum(dim=-1, keepdim=True) + eps)
+
 
 # Chunk length of the torch prefill reference.
 _TORCH_CHUNK = 64
@@ -313,6 +319,40 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         bases, layout = prepare_mamba_state_cache_access(views)
         self.state_cache_bases = tuple(bases)
         self.state_cache_layout = layout
+        self._v6p = None
+        if DN_DECODE_V6P:
+            self._v6p = self._prepare_v6p()
+        if self.layer_idx == 0:
+            from vllm.logger import init_logger
+
+            init_logger(__name__).info(
+                "DeltaNet state cache: bases %s, layout %s, v6p %s",
+                [(tuple(b.shape), b.dtype) for b in self.state_cache_bases], layout, self._v6p,
+            )
+
+    def _prepare_v6p(self):
+        """Geometry of the recurrent state for ``kernels/deltanet_decode_v6p.py``, or None.
+
+        The kernel addresses page ``p``'s ``[dk, H, dv]`` state at ``p * stride + off`` of the
+        float32 carrier viewed as ``[numel / stride, stride]``."""
+        from vllm_neuron.functional.recurrent_state import _state_layout_in_base
+
+        base_index, dtype, shape, stride, offset = self.state_cache_layout[0]
+        base = self.state_cache_bases[base_index]
+        if dtype != torch.float32 or base.dtype != torch.float32:
+            return None
+        if tuple(shape[1:]) != (self.head_k_dim, self.num_v_heads, self.head_v_dim):
+            return None
+        if self.head_k_dim != 128 or self.head_v_dim != 128:
+            return None
+        (_, _), (page_stride, _), base_off = _state_layout_in_base(base, dtype, shape, stride, offset)
+        if base.numel() % page_stride:
+            return None
+        from .kernels import deltanet_decode_v6p
+
+        geometry = (base.numel() // page_stride, page_stride, base_off % page_stride, self.num_v_heads)
+        deltanet_decode_v6p.prepare(*geometry)
+        return base_index, geometry, base_off // page_stride
 
     def _read_states(self, meta: dict) -> tuple[torch.Tensor, torch.Tensor]:
         """Read ``(conv [B, K-1, conv_dim], recurrent [B, H, Dk, Dv])``; cold rows read zeros."""
@@ -331,6 +371,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         window = self.conv_kernel_size - 1
         rows = conv.shape[0]
         conv = conv.reshape(rows, -1)[:, : window * conv.shape[-1]].reshape(rows, window, conv.shape[-1])
+        if DN_DECODE_V6P:  # stored [dk, H, dv]
+            rec = rec.transpose(-3, -2)
         # The recurrence runs in float32 whatever the state dtype of the cache.
         return conv, rec.float()
 
@@ -360,6 +402,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if pad:
             conv = torch.cat([conv, conv.new_zeros(*conv.shape[:-2], pad, conv.shape[-1])], dim=-2)
         rec = rec.to(self.state_dtype)
+        if DN_DECODE_V6P:  # stored [dk, H, dv]
+            rec = rec.transpose(-3, -2).contiguous()
         if self.state_pages_read_as_kv:
             rec, conv = _finite_as_bf16(rec), _finite_as_bf16(conv)
         write_mamba_state_pages(
@@ -414,9 +458,32 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         return selector @ rows_in
 
 
-    def _project(self, hidden_states: torch.Tensor):
+    def build_decode_weights(self) -> None:
+        """DN_QKVZ_FUSED: one contiguous ``[qkv | z | ba | 0]`` copy of the input projections for
+        decode, zero-padded to a multiple of 512 columns (at its own width the fused matmul
+        compiles to a much slower schedule)."""
+        if not DN_QKVZ_FUSED:
+            return
+        parts = [self.in_proj_qkv_weight, self.in_proj_z_weight, self.in_proj_ba_weight]
+        width = sum(p.shape[1] for p in parts)
+        pad = (-width) % 512
+        dev = parts[0].device
+        if dev.type == "meta":
+            w = torch.empty(self.hidden_size, width + pad, dtype=self.dtype, device=dev)
+        else:
+            cpu = [p.detach().cpu() for p in parts]
+            cpu.append(torch.zeros(self.hidden_size, pad, dtype=self.dtype))
+            w = torch.cat(cpu, dim=1).contiguous().to(dev)
+        self.qkvz_dec_weight = nn.Parameter(w, requires_grad=False)
+
+    def _project(self, hidden_states: torch.Tensor, decode: bool = False):
         """``hidden -> (qkv, z, b, a)``. ``b``/``a`` are the raw gate inputs."""
         hidden_states = hidden_states.to(self.dtype)
+        if decode and getattr(self, "qkvz_dec_weight", None) is not None:
+            out = hidden_states @ self.qkvz_dec_weight
+            c, vd, nv = self.conv_dim, self.value_dim, self.num_v_heads
+            return (out[..., :c], out[..., c : c + vd], out[..., c + vd : c + vd + nv],
+                    out[..., c + vd + nv : c + vd + 2 * nv])
         qkv = hidden_states @ self.in_proj_qkv_weight
         z = hidden_states @ self.in_proj_z_weight
         ba = hidden_states @ self.in_proj_ba_weight
@@ -535,6 +602,73 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         core = self._gated_norm(core.reshape(num_tokens, self.num_v_heads, self.head_v_dim), z)
         return core @ self.out_proj_weight
 
+    def _forward_decode_v6p(self, hidden_states, meta, rows) -> torch.Tensor:
+        """``forward_decode`` with the recurrence in ``kernels/deltanet_decode_v6p.py``: the
+        recurrent states are read and written in place by page id; the conv windows go
+        through the row kernels (conv entry of the layout only)."""
+        from vllm_neuron.model.kv_cache import mamba_state_page_ids
+
+        from .kernels.deltanet_decode_v6p import deltanet_decode_v6p
+
+        base_index, geometry, page_shift = self._v6p
+        layout = self.state_cache_layout
+        num_pages = int(layout[0][2][0])
+        qkv, z, b, a = self._project(hidden_states, decode=True)
+
+        read_table = meta["recurrent_state_read_page_ids"]
+        write_table = meta["recurrent_state_write_page_ids"]
+        if write_table.shape[1] != 1:
+            raise ValueError(f"{self.layer_name}: {write_table.shape[1]} write columns in decode")
+        rid = mamba_state_page_ids(read_table.to(torch.int32), num_pages)[:, 0]
+        wid = mamba_state_page_ids(write_table.to(torch.int32), num_pages)[:, 0]
+        cold = meta.get("recurrent_state_cold")
+        if cold is None:
+            cold = ~meta["recurrent_state_read_valid"].to(torch.bool)
+        rvalid = (rid > 0) & ~cold.reshape(-1).to(torch.bool)
+        wvalid = wid > 0
+
+        (conv,) = read_mamba_state_pages(
+            self.state_cache_bases, (layout[1],), read_table.to(torch.int32), cold=cold
+        )
+        window = self.conv_kernel_size - 1
+        conv = conv.reshape(rows, -1)[:, : window * conv.shape[-1]].reshape(rows, window, conv.shape[-1])
+        conv_prev = conv.to(qkv.dtype)
+        w = self.conv1d_weight
+        mixed = qkv * w[:, window]
+        for tap in range(window):
+            mixed = mixed + conv_prev[:, tap] * w[:, tap]
+        mixed = F.silu(mixed)
+        q, k, v = self._split_heads(mixed, (rows, 1))
+        q, k = repeat_gdn_key_heads(q, k, self.num_v_heads)  # [rows, 1, H, dk]
+        q = l2norm_f32(q.float()) * (self.head_k_dim**-0.5)
+        k = l2norm_f32(k.float())
+        beta, g = self._gates(b, a)  # [rows, H]
+        H = self.num_v_heads
+        core = deltanet_decode_v6p(
+            self.state_cache_bases[base_index],
+            geometry,
+            rid + page_shift,
+            wid + page_shift,
+            q.reshape(rows, H, -1),
+            k.reshape(rows, H, -1),
+            v.float().reshape(rows, H, -1),
+            beta * wvalid.view(rows, 1).float(),
+            g.exp(),
+            rvalid.view(rows, 1).float().expand(rows, H),
+        )
+        core = self._gated_norm(core, z)
+
+        new_conv = torch.cat([conv_prev[:, 1:], qkv.unsqueeze(1)], dim=1).to(self.state_dtype)
+        pad = layout[1][2][1] - new_conv.shape[-2]
+        if pad:
+            new_conv = torch.cat([new_conv, new_conv.new_zeros(rows, pad, new_conv.shape[-1])], dim=-2)
+        write_mamba_state_pages(self.state_cache_bases, (layout[1],), write_table.to(torch.int32), (new_conv,))
+
+        output = core @ self.out_proj_weight
+        if self.world_size > 1:
+            self.tp_group.all_reduce(output)
+        return output
+
     def forward_decode(self, hidden_states, meta) -> torch.Tensor:
         """One recurrent step for each row of the batch."""
         rows = meta["block_table_tensor"].shape[0]
@@ -543,7 +677,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 f"{self.layer_name}: decode takes one token per request, got "
                 f"{hidden_states.shape[0]} tokens for {rows} requests."
             )
-        qkv, z, b, a = self._project(hidden_states)
+        # (pages attention may read as K/V would need the bf16-finite bit clear: not done in the kernel)
+        if (
+            self._v6p is not None
+            and not self.state_pages_read_as_kv
+            and not meta.get(RECURRENT_STATE_CHECKPOINT_EACH_TOKEN, False)
+        ):
+            return self._forward_decode_v6p(hidden_states, meta, rows)
+        qkv, z, b, a = self._project(hidden_states, decode=True)
         conv_prev, state = self._read_states(meta)  # [B, K-1, C]
         conv_prev = conv_prev.to(qkv.dtype)
 

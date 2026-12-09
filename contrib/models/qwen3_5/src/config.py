@@ -17,6 +17,8 @@ far more to debug than an early exception.
 
 from __future__ import annotations
 
+import os
+
 import math
 
 from dataclasses import dataclass, field
@@ -209,6 +211,9 @@ class Qwen3_5TextConfig:
         v_heads = self.linear_num_value_heads // tp_size
         conv_dim = 2 * k_heads * self.linear_key_head_dim + v_heads * self.linear_value_head_dim
         rec = (v_heads, self.linear_key_head_dim, self.linear_value_head_dim)
+        if os.environ.get("QWEN3_5_DN_DECODE_V6P", "0") == "1":
+            # kernels/deltanet_decode_v6p.py: [dk, H, dv], so a key row of a page is contiguous
+            rec = (self.linear_key_head_dim, v_heads, self.linear_value_head_dim)
         rec_size = v_heads * self.linear_key_head_dim * self.linear_value_head_dim
         rows = self.linear_conv_kernel_dim - 1
 
