@@ -5616,7 +5616,13 @@ class NeuronModelRunnerV2:
             >>> runner._compile_forward_adapter(restore_package=False)  # doctest: +SKIP
         """
         from vllm_neuron.vllm.inductor_cache import caching_precompile_enabled
+        from vllm_neuron.vllm.patches.hlo_location_patch import (
+            apply_hlo_location_patch,
+        )
 
+        # Keep paths and line numbers out of the StableHLO before any trace, so
+        # the NEFF key does not depend on where the code lives.
+        apply_hlo_location_patch()
         if restore_package or not caching_precompile_enabled():
             self._compile_forward_adapter_impl()
             self._package_restore_deferred = False
