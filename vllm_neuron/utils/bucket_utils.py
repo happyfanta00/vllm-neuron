@@ -9,6 +9,7 @@ compiled model execution :
 """
 
 import logging
+import os
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -595,6 +596,38 @@ def validate_decode_context_length_buckets(
 # =============================================================================
 # Bucket Lookup
 # =============================================================================
+
+
+def decode_fallback_graph_enabled() -> bool:
+    """Return False when the ``max_model_len`` decode graph is not compiled.
+
+    Every decode bucket list normally ends with a ``max_model_len`` fallback
+    graph. A screening configuration that only measures a few representative
+    buckets sets ``VLLM_NEURON_SKIP_DECODE_FALLBACK_GRAPH=1`` to leave that
+    graph out. A decode step longer than the largest configured bucket then
+    fails instead of running on a graph that was never compiled.
+
+    Examples:
+        >>> os.environ["VLLM_NEURON_SKIP_DECODE_FALLBACK_GRAPH"] = "1"
+        >>> decode_fallback_graph_enabled()
+        False
+    """
+    return os.environ.get("VLLM_NEURON_SKIP_DECODE_FALLBACK_GRAPH", "0") != "1"
+
+
+def decode_ctx_buckets_with_fallback(
+    buckets: list[int], max_model_len: int
+) -> list[int]:
+    """Return the decode context buckets that have a compiled graph.
+
+    Examples:
+        >>> _ = os.environ.pop("VLLM_NEURON_SKIP_DECODE_FALLBACK_GRAPH", None)
+        >>> decode_ctx_buckets_with_fallback([8192, 65536], 262144)
+        [8192, 65536, 262144]
+    """
+    if decode_fallback_graph_enabled():
+        return list(buckets) + [max_model_len]
+    return list(buckets)
 
 
 def get_bucket_for_count(count: int, buckets: list[int]) -> int:

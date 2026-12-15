@@ -7050,16 +7050,26 @@ class NeuronModelRunnerV2:
         buckets = self.neuron_config.decode_context_length_buckets
         if buckets is None:
             return None
-        from vllm_neuron.utils.bucket_utils import get_bucket_for_count
+        from vllm_neuron.utils.bucket_utils import (
+            decode_ctx_buckets_with_fallback,
+            get_bucket_for_count,
+        )
 
         positions = (
             1
             if self._speculator is None
             else self._speculator.decode_window_positions()
         )
-        return get_bucket_for_count(
-            max_num_computed + positions, list(buckets) + [self.max_model_len]
-        )
+        needed = max_num_computed + positions
+        compiled = decode_ctx_buckets_with_fallback(buckets, self.max_model_len)
+        if needed > compiled[-1]:
+            raise RuntimeError(
+                f"Decode step needs {needed} KV positions, more than the largest "
+                f"compiled decode bucket {compiled[-1]}. The max_model_len decode "
+                "graph is left out because VLLM_NEURON_SKIP_DECODE_FALLBACK_GRAPH=1; "
+                "keep requests within the largest bucket."
+            )
+        return get_bucket_for_count(needed, compiled)
 
     def _decode_ctx_num_blocks(self, group: int, ctx_bucket: int | None) -> int | None:
         """Return the kernel block-table width for a full-attention decode group.

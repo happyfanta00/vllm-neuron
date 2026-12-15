@@ -3128,7 +3128,11 @@ class NeuronWorker(WorkerBase):
         if decode_ctx_buckets is None:
             return [(b, max_model_len) for b in num_seqs_buckets]
 
-        ctx_buckets_with_fallback = list(decode_ctx_buckets) + [max_model_len]
+        from vllm_neuron.utils.bucket_utils import decode_ctx_buckets_with_fallback
+
+        ctx_buckets_with_fallback = decode_ctx_buckets_with_fallback(
+            decode_ctx_buckets, max_model_len
+        )
         return [(b, s) for b in num_seqs_buckets for s in ctx_buckets_with_fallback]
 
     def _extract_decode_graphs_sequential(self, targets: list[tuple[int, int]]) -> None:
