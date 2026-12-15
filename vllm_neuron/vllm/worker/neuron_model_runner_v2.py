@@ -5556,6 +5556,28 @@ class NeuronModelRunnerV2:
     # ------------------------------------------------------------------
     # Compile and warmup.
     # ------------------------------------------------------------------
+    def release_compiled_model(self) -> None:
+        """Drop every reference to the compiled graphs, so their NEFFs can unload.
+
+        For an in-place graph swap (``NeuronWorker.hot_reload_graphs``): call it
+        before ``torch._dynamo.reset``; ``redecorate_compiled_model`` builds the
+        wrappers again.
+        """
+        for attr in (
+            "_forward_adapter",
+            "_split_sampler_adapter",
+            "capture_backend_model",
+            "_stateless_decode_model",
+            "_stateless_decode_capture_model",
+            "encoder_capture_backend",
+            "_draft_adapter",
+            "_draft_capture_model",
+        ):
+            if getattr(self, attr, None) is not None:
+                setattr(self, attr, None)
+        self._kv_cache_page_copy_kernels = {}
+        self._kv_cache_page_copy_ready_buckets = {}
+
     def redecorate_compiled_model(self) -> None:
         """Compile the forward adapter again, so it loads the flushed package.
 

@@ -74,6 +74,29 @@ from vllm_neuron.vllm.worker.neuron_profiler import (
 logger = logging.getLogger(__name__)
 
 
+def _rank_device_memory_bytes(logical_core: int) -> int:
+    """Device memory in use behind one logical NeuronCore, from the driver's sysfs.
+
+    With LNC2 a logical core spans 2 physical cores; sum both. Returns -1 when
+    the counters are absent (CPU modes).
+    """
+    lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
+    per_device = 8 // lnc
+    device, local = divmod(logical_core, per_device)
+    total = 0
+    for physical in range(local * lnc, local * lnc + lnc):
+        path = (
+            f"/sys/devices/virtual/neuron_device/neuron{device}/neuron_core{physical}"
+            "/stats/memory_usage/device_mem/total"
+        )
+        try:
+            with open(path) as f:
+                total += int(f.read().split()[0])
+        except (OSError, ValueError):
+            return -1
+    return total
+
+
 def cpu_compile_placeholder_device() -> bool:
     """Return True when CPU-compile mode traces on placeholder Neuron tensors.
 
@@ -1943,6 +1966,103 @@ class NeuronWorker(WorkerBase):
 
             populate_host_tiers(get_kv_transfer_group())
         return compilation_times
+
+    # The package guards record the grad mode the lanes compiled in.
+    @in_lane_grad_mode
+    def hot_reload_graphs(self, package_dir: str = "") -> dict[str, Any]:
+        """Swap every compiled graph for the ones in a precompile package, in place.
+
+        For the resident screening engine (``/collective_rpc`` with
+        ``{"method": "hot_reload_graphs"}``; every rank runs it). Weights, the KV
+        cache and the process groups stay; only the compiled graphs change.
+
+        1. With ``package_dir``, replace this rank's Dynamo package with the one
+           in ``package_dir``: the ``neuron/torch_compile`` directory of a
+           CPU-compile run with the same configuration and ``VLLM_CACHE_ROOT``
+           path, so it holds this server's fingerprint directory. Its NEFFs must
+           already be in this server's NEFF cache. Without ``package_dir``,
+           restore the package already in place.
+        2. Drop every reference to the old compiled graphs, then compile the
+           wrappers again: they restore the package from disk and load its
+           NEFFs.
+        3. Run the startup warmups once per graph. A graph the package does not
+           cover raises instead of tracing here: this process has used the
+           compiler, so it cannot trace in parallel, and a serial trace takes
+           longer than a cold restart.
+
+        The old NEFFs stay loaded on the device: Lite keeps every NEFF it has
+        loaded until the process exits, and has no call to unload one. Each
+        swap to graphs not loaded before therefore adds their size (about
+        0.14 GiB per rank for the 3 screening decode graphs); the caller
+        restarts the server when the device memory reaches its limit.
+
+        The caller resets the prefix cache afterwards (``/reset_prefix_cache``).
+        Returns timings and this rank's device memory before and after.
+        """
+        import gc
+        import shutil
+
+        def device_mem() -> int:
+            return _rank_device_memory_bytes(self.rank_core_id())
+
+        t0 = time.perf_counter()
+        before = device_mem()
+        if package_dir:
+            here = os.environ["TORCHINDUCTOR_CACHE_DIR"]
+            rank_rel = os.path.relpath(here, os.path.dirname(os.path.dirname(os.path.dirname(here))))
+            src = os.path.join(package_dir, rank_rel)
+            if not os.path.isdir(os.path.join(src, "dynamo")):
+                raise FileNotFoundError(f"No package for this rank at {src}")
+            dst = os.path.join(here, "dynamo")
+            if os.path.isdir(dst):
+                os.rename(dst, f"{dst}.old.{int(time.time() * 1000)}")
+            shutil.copytree(os.path.join(src, "dynamo"), dst)
+            if os.path.isdir(os.path.join(src, "aotautograd")):
+                shutil.copytree(
+                    os.path.join(src, "aotautograd"),
+                    os.path.join(here, "aotautograd"),
+                    dirs_exist_ok=True,
+                )
+        from libtorch_neuronx_lite._compiler import _C as lite_c
+
+        self.model_runner.release_compiled_model()
+        torch._dynamo.reset()
+        # torch._dynamo.reset() keeps the restored backends in PrecompileContext;
+        # drop them too, or every swap keeps the previous graphs' host objects.
+        from torch._dynamo.precompile_context import PrecompileContext
+
+        PrecompileContext.clear()
+        # A package install also binds each compiled function as a global
+        # (``__compiled_fn_<n>_<uuid>``) of the module its code comes from.
+        for module in list(sys.modules.values()):
+            names = getattr(module, "__dict__", None)
+            if not isinstance(names, dict):
+                continue
+            for name in [n for n in names if isinstance(n, str) and n.startswith("__compiled_fn_")]:
+                del names[name]
+        lite_c._clear_compilation_memory_cache()
+        gc.collect()
+        self.model_runner.redecorate_compiled_model()
+        t_restore = time.perf_counter()
+        tp_barrier()
+        with torch.compiler.set_stance("fail_on_recompile"):
+            self.model_runner.warmup_kv_cache_page_copy()
+            self._warmup_prefill()
+            self._warmup_decode()
+        tp_barrier()
+        t_end = time.perf_counter()
+        return {
+            "rank": self.rank,
+            "restore_s": round(t_restore - t0, 2),
+            "warmup_s": round(t_end - t_restore, 2),
+            "total_s": round(t_end - t0, 2),
+            "device_mem_before": before,
+            "device_mem_after": device_mem(),
+        }
+
+    def rank_core_id(self) -> int:
+        """Return the first physical NeuronCore index behind this rank."""
+        return int(os.environ.get("NEURON_RT_VISIBLE_CORES", "0").split("-")[0].split(",")[0])
 
     def _compile_or_warm_up_model(self) -> CompilationTimes:
         """
