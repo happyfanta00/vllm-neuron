@@ -1452,9 +1452,14 @@ class NeuronModelRunnerV2:
             if envs.VLLM_NEURON_CPU_COMPILE:
                 weight_load_start_time = time.perf_counter()
                 if hasattr(model, "load_weights_lite"):
+                    # On the placeholder Neuron device, tensors the model keeps as
+                    # plain attributes (Qwen3.5's gdn_mask_pack) must be created
+                    # there too: to_empty below moves only parameters and
+                    # buffers, and a guard on a CPU attribute fails on the device
+                    # server, which then traces again.
                     model.load_weights_lite(
                         model_config.model,
-                        _torch.device("cpu"),
+                        self.device if self.device.type == "neuron" else _torch.device("cpu"),
                         self.vllm_config.load_config.download_dir,
                     )
                 # Add the LoRA weights before the meta cast, so that the
