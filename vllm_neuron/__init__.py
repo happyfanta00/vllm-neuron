@@ -11,6 +11,15 @@ import warnings
 # With "-1", vLLM disables Triton and its host ops use the PyTorch path.
 os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 
+# Name the native route explicitly, before the first Lite import. vLLM Neuron
+# runs native when VLLM_NEURON_BACKEND is unset (envs.is_native_backend), but
+# Lite only recognises the route when the variable says so. When unset, Lite
+# keeps its XLA-route defaults: it leaves Dynamo caching-precompile and the
+# AOTAutograd cache off (so every warm start re-traces every bucket) and installs
+# its XLA torch overrides. ``setdefault`` semantics: an explicit value wins.
+if not os.environ.get("VLLM_NEURON_BACKEND", "").strip():
+    os.environ["VLLM_NEURON_BACKEND"] = "neuron_native"
+
 # Seed the LNC degree HERE, before the first Lite import. Lite sets
 # NEURON_LOGICAL_NC_CONFIG to its own default when the variable is unset, and NRT,
 # the compiler flag, and the NKI launch grids all read the variable. So the

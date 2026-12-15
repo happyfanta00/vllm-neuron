@@ -1888,6 +1888,11 @@ class NeuronWorker(WorkerBase):
             ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
         # Delegate to model runner to initialize KV cache
         self.model_runner.initialize_kv_cache(kv_cache_config)
+        # The precompile package guards read the bound caches, so the runner
+        # restores the package only now. See _compile_forward_adapter.
+        restore = getattr(self.model_runner, "restore_deferred_package", None)
+        if restore is not None and restore():
+            logger.info("Compiled the forward adapter again to restore the precompile package.")
 
     @_add_headroom_guidance_to_hbm_errors
     # warmup and compilation: this is what compiles, so it sets the mode the lane compiled in
@@ -2836,6 +2841,18 @@ class NeuronWorker(WorkerBase):
         from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
 
         if not native_compile_only or not self.vllm_config.use_v2_model_runner:
+            return False
+        # The grouping exists for graph breaks: a hybrid model that compiles its
+        # recurrent cache access as explicit child regions splits the forward
+        # into several graphs, and Dynamo resume functions do not survive the
+        # lane merge. A model that compiles in one full graph (for example the
+        # Qwen3.5 contrib model) has no graph breaks and no resume functions,
+        # so its buckets can trace in separate lanes.
+        runner = self.model_runner
+        model = getattr(runner, "model", None)
+        if getattr(runner, "_fullgraph_enabled", False) and not getattr(
+            model, "uses_explicit_neuron_compile_regions", False
+        ):
             return False
         # The target's recurrent compile regions need grouping whatever the
         # drafter is. The runner rejects drafters that cannot keep the state.

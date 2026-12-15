@@ -1528,7 +1528,9 @@ class NeuronModelRunnerV2:
 
                 self._pooling_runner = NeuronPoolingRunner(self.model, self.vllm_config)
             self._init_split_sampling()
-            self._compile_forward_adapter()
+            # Restore the precompile package after initialize_kv_cache, not here.
+            # See _compile_forward_adapter.
+            self._compile_forward_adapter(restore_package=False)
         except Exception:
             self.model = None
             self._forward_adapter = None
@@ -5596,7 +5598,49 @@ class NeuronModelRunnerV2:
         )
         logger.info("Multimodal encoder (%s) compiled separately", attr)
 
-    def _compile_forward_adapter(self) -> None:
+    def _compile_forward_adapter(self, restore_package: bool = True) -> None:
+        """Compile and publish the forward adapter, optionally without a restore.
+
+        With Dynamo caching-precompile on, ``torch.compile`` loads the saved
+        package and builds its guards at once, when the wrapper is created. The
+        guards read state that only exists after ``initialize_kv_cache``: the
+        recurrent-state row shims (``recurrent_state._READ_SHIMS[width]``) and
+        the bound cache views. At ``load_model`` time a guard source raises
+        ``KeyError``, which torch does not catch, and the warm start fails.
+
+        ``restore_package=False`` therefore compiles with caching-precompile
+        off for this call and marks the wrapper as package-less.
+        ``restore_deferred_package`` compiles again once the caches are bound.
+
+        Examples:
+            >>> runner._compile_forward_adapter(restore_package=False)  # doctest: +SKIP
+        """
+        from vllm_neuron.vllm.inductor_cache import caching_precompile_enabled
+
+        if restore_package or not caching_precompile_enabled():
+            self._compile_forward_adapter_impl()
+            self._package_restore_deferred = False
+            return
+        with torch._dynamo.config.patch(caching_precompile=False):
+            self._compile_forward_adapter_impl()
+        self._package_restore_deferred = True
+
+    def restore_deferred_package(self) -> bool:
+        """Compile the adapter again if ``load_model`` deferred the package restore.
+
+        Call this after ``initialize_kv_cache``, before any trace or warmup.
+        Return True when the adapter was compiled again.
+
+        Examples:
+            >>> runner.restore_deferred_package()  # doctest: +SKIP
+            True
+        """
+        if not getattr(self, "_package_restore_deferred", False):
+            return False
+        self._compile_forward_adapter()
+        return True
+
+    def _compile_forward_adapter_impl(self) -> None:
         """Compile and publish the forward adapter for the loaded model.
 
         Compile the adapter unless eager mode or the synthetic model is in use.
