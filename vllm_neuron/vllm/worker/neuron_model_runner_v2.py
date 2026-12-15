@@ -124,6 +124,24 @@ _KV_CACHE_COPY_DRAIN_INTERVAL = 8
 _KV_CACHE_COPY_MAX_BUCKET = 64
 
 
+
+def _storage_identity(tensor: torch.Tensor) -> int:
+    """Name the allocation behind a tensor.
+
+    ``data_ptr()`` names it on a device. In CPU-compile mode every meta tensor
+    reports 0 and a placeholder Neuron tensor has no data pointer, so those use
+    the storage object's address. Views of one allocation share the storage
+    object, so both names agree on which tensors share an allocation.
+    """
+    storage = tensor.untyped_storage()
+    if tensor.device.type != "meta":
+        try:
+            return storage.data_ptr()
+        except RuntimeError:
+            pass
+    return storage._cdata
+
+
 class _DebugLogitRow(NamedTuple):
     logit_row: int
     batch_idx: int
@@ -1443,7 +1461,14 @@ class NeuronModelRunnerV2:
                 # CPU-compiled graphs include them.
                 if lora_model_config is not None:
                     model = apply_lora_to_model(model, lora_model_config)
-                model = model.to("meta")
+                if self.device.type == "neuron":
+                    # Placeholder Neuron device (see
+                    # neuron_worker.cpu_compile_placeholder_device): no tensor
+                    # keeps its bytes, and some are still meta here, so give
+                    # every tensor empty placeholder storage.
+                    model = model.to_empty(device=self.device)
+                else:
+                    model = model.to("meta")
                 self._weight_load_intervals.append(
                     (weight_load_start_time, time.perf_counter())
                 )
@@ -3063,7 +3088,7 @@ class NeuronModelRunnerV2:
         for name, spec in spec_by_layer.items():
             if name in recurrent_specs or name in dense_attention_pages:
                 continue
-            storage = raw_by_layer[name].untyped_storage().data_ptr()
+            storage = _storage_identity(raw_by_layer[name])
             pool_dtypes.setdefault(storage, set()).add(spec.dtype)
         return {storage for storage, dtypes in pool_dtypes.items() if len(dtypes) > 1}
 
@@ -8219,7 +8244,7 @@ class NeuronModelRunnerV2:
                 if raw is not None:
                     if (
                         not raw.is_contiguous()
-                        or raw.untyped_storage().data_ptr() != storage.data_ptr()
+                        or _storage_identity(raw) != _storage_identity(carrier)
                     ):
                         raise ValueError(
                             "The cache layer span must share its storage carrier."
@@ -8251,13 +8276,7 @@ class NeuronModelRunnerV2:
                         "The cache layer span must contain complete aligned pages."
                     )
                 span = (offset - carrier_offset, length)
-                # Meta tensors (CPU-compile mode) all report data_ptr() 0, so
-                # name the allocation by its storage object there instead.
-                storage_id = (
-                    storage._cdata
-                    if carrier.device.type == "meta"
-                    else storage.data_ptr()
-                )
+                storage_id = _storage_identity(carrier)
                 key = (
                     carrier.device,
                     storage_id,
@@ -8502,7 +8521,7 @@ class NeuronModelRunnerV2:
             layout
             for layout in self._cached_kv_cache_page_copy_layouts()
             if zero_storages is None
-            or layout[0].untyped_storage().data_ptr() in zero_storages
+            or _storage_identity(layout[0]) in zero_storages
         ]
         if not layouts:
             return

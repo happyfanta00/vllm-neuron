@@ -73,6 +73,18 @@ from vllm_neuron.vllm.worker.neuron_profiler import (
 
 logger = logging.getLogger(__name__)
 
+
+def cpu_compile_placeholder_device() -> bool:
+    """Return True when CPU-compile mode traces on placeholder Neuron tensors.
+
+    Set ``VLLM_NEURON_CPU_COMPILE_PLACEHOLDER_DEVICE=1`` together with
+    ``VLLM_NEURON_CPU_COMPILE=1`` and the device server's
+    ``NEURON_VISIBLE_DEVICES`` to prepare both the NEFFs and the precompile
+    packages of a device server on a machine without Neuron devices.
+    """
+    return os.environ.get("VLLM_NEURON_CPU_COMPILE_PLACEHOLDER_DEVICE", "0") == "1"
+
+
 # The neuronx-cc limit of a DMA offset (HWAPOffset, uint32, in bytes), and the margin that the
 # stacked GK KV cap keeps below it.
 _GK_DGE_MAX_HWAP_OFFSET = 2**32
@@ -808,7 +820,16 @@ class NeuronWorker(WorkerBase):
         if envs.VLLM_NEURON_CPU_MODE:
             self.device = torch.device("cpu")
         elif envs.VLLM_NEURON_CPU_COMPILE:
-            self.device = torch.device("meta")
+            if cpu_compile_placeholder_device():
+                # Trace on placeholder Neuron tensors (Lite compile-only mode:
+                # no runtime, no device memory) instead of meta tensors. The
+                # precompile package guards record each tensor's device, so
+                # only a trace on neuron:<local rank>, as on the device
+                # server, gives packages the device server can restore.
+                os.environ["NEURON_LIBTORCH_COMPILE_ONLY"] = "1"
+                self.device = torch.device(f"neuron:{self.local_rank}")
+            else:
+                self.device = torch.device("meta")
 
         # Install replica-mesh patches before any process group is created.
         # Deferred from plugin-load time (vllm_neuron/__init__.py) because

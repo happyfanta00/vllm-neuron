@@ -133,12 +133,18 @@ def _cache_dtype() -> str:
 def _storage_id(tensor: torch.Tensor) -> int:
     """Name the allocation behind a tensor.
 
-    ``data_ptr()`` names it on a device, but every meta tensor (CPU-compile mode)
-    reports 0, which would make all caches look like one allocation and change
-    the traced graph. Meta tensors use the storage object's address instead.
+    ``data_ptr()`` names it on a device. In CPU-compile mode it does not: every
+    meta tensor reports 0, and a placeholder Neuron tensor has no data pointer.
+    Both would make the caches look like one allocation and change the traced
+    graph, so they use the storage object's address instead.
     """
     storage = tensor.untyped_storage()
-    return storage._cdata if tensor.device.type == "meta" else storage.data_ptr()
+    if tensor.device.type != "meta":
+        try:
+            return storage.data_ptr()
+        except RuntimeError:
+            pass
+    return storage._cdata
 
 
 class Qwen3_5RMSNorm(nn.Module):
