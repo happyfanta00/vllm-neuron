@@ -8251,9 +8251,16 @@ class NeuronModelRunnerV2:
                         "The cache layer span must contain complete aligned pages."
                     )
                 span = (offset - carrier_offset, length)
+                # Meta tensors (CPU-compile mode) all report data_ptr() 0, so
+                # name the allocation by its storage object there instead.
+                storage_id = (
+                    storage._cdata
+                    if carrier.device.type == "meta"
+                    else storage.data_ptr()
+                )
                 key = (
                     carrier.device,
-                    storage.data_ptr(),
+                    storage_id,
                     carrier_offset,
                     carrier_length,
                 )

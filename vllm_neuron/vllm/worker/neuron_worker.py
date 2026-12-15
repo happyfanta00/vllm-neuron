@@ -1075,6 +1075,15 @@ class NeuronWorker(WorkerBase):
             first = dp_index * num_local_ranks
             local_ranks = range(first, first + num_local_ranks)
             os.environ["NEURON_VISIBLE_DEVICES"] = ",".join(str(c) for c in local_ranks)
+        elif envs.VLLM_NEURON_CPU_COMPILE:
+            # CPU-compile with the device server's NEURON_VISIBLE_DEVICES: give
+            # each rank the core the device server will give it. No device is
+            # opened; Lite names the per-rank precompile package directory after
+            # NEURON_RT_VISIBLE_CORES ("cores_<N>"), so the device server then
+            # finds and restores the packages this run saves instead of tracing
+            # every graph again.
+            visible_devices = self._get_visible_devices()
+            os.environ["NEURON_RT_VISIBLE_CORES"] = f"{visible_devices[self.local_rank]}"
 
         # --- Distributed environment init -----------------------------------
         parallel_config = vllm_config.parallel_config

@@ -130,6 +130,17 @@ def _cache_dtype() -> str:
         return "auto"
 
 
+def _storage_id(tensor: torch.Tensor) -> int:
+    """Name the allocation behind a tensor.
+
+    ``data_ptr()`` names it on a device, but every meta tensor (CPU-compile mode)
+    reports 0, which would make all caches look like one allocation and change
+    the traced graph. Meta tensors use the storage object's address instead.
+    """
+    storage = tensor.untyped_storage()
+    return storage._cdata if tensor.device.type == "meta" else storage.data_ptr()
+
+
 class Qwen3_5RMSNorm(nn.Module):
     """RMSNorm with a zero-centred weight: ``normalise(x) * (1 + weight)``.
 
@@ -1531,14 +1542,11 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
             mixer.k_cache, mixer.v_cache = k_cache, v_cache
             attention.append(mixer)
 
-        state_storage = {
-            base.untyped_storage().data_ptr() for d in deltanet for base in d.state_cache_bases
-        }
+        state_storage = {_storage_id(base) for d in deltanet for base in d.state_cache_bases}
         shared = [
             a.layer_name
             for a in attention
-            if {a.k_cache.untyped_storage().data_ptr(), a.v_cache.untyped_storage().data_ptr()}
-            & state_storage
+            if {_storage_id(a.k_cache), _storage_id(a.v_cache)} & state_storage
         ]
         if shared and any(a.k_cache.dtype == _FP8_KV for a in attention):
             raise NotImplementedError(
