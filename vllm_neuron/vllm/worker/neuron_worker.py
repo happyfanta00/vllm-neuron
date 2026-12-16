@@ -2060,6 +2060,24 @@ class NeuronWorker(WorkerBase):
             "device_mem_after": device_mem(),
         }
 
+    def describe_compiled_graphs(self) -> dict[str, Any]:
+        """Report the compiled graphs this rank currently holds (read-only).
+
+        For checking a graph swap (``/collective_rpc``): one SHA-256 prefix per
+        Lite backend output in memory. The Lite cache key is derived from the
+        lowered graph, so a changed graph has a different key. Two servers that
+        hold the same graphs report the same set.
+        """
+        import gc
+        import hashlib
+
+        keys = sorted({
+            hashlib.sha256(o.cache_key.encode()).hexdigest()[:16]
+            for o in gc.get_objects()
+            if type(o).__name__ == "NeuronOutputCode" and isinstance(getattr(o, "cache_key", None), str)
+        })
+        return {"rank": self.rank, "graph_keys": keys}
+
     def rank_core_id(self) -> int:
         """Return the first physical NeuronCore index behind this rank."""
         return int(os.environ.get("NEURON_RT_VISIBLE_CORES", "0").split("-")[0].split(",")[0])
