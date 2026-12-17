@@ -2049,6 +2049,7 @@ class NeuronWorker(WorkerBase):
             self.model_runner.warmup_kv_cache_page_copy()
             self._warmup_prefill()
             self._warmup_decode()
+        self._drop_unused_executors()
         tp_barrier()
         t_end = time.perf_counter()
         return {
@@ -2059,6 +2060,33 @@ class NeuronWorker(WorkerBase):
             "device_mem_before": before,
             "device_mem_after": device_mem(),
         }
+
+    @staticmethod
+    def _drop_unused_executors() -> None:
+        """Drop the Lite Executors of graphs that no live compiled graph uses.
+
+        The native backend keeps one Executor (and its loaded NEFF) per graph
+        cache_key for the life of the process. After a swap the graphs the new
+        package no longer has would stay loaded; dropping their Executors lets
+        the runtime unload those NEFFs. A graph the new package keeps reuses its
+        Executor, and one that names another NEFF for the same cache_key is
+        rebuilt by the neff-args index patch.
+        """
+        import gc
+
+        try:
+            from libtorch_neuronx_lite.compile import native_backend
+        except ImportError:
+            return
+        live = {
+            o.cache_key for o in gc.get_objects()
+            if type(o).__name__ == "NeuronOutputCode" and isinstance(getattr(o, "cache_key", None), str)
+        }
+        with native_backend._EXECUTORS_LOCK:
+            for key in [k for k in native_backend._EXECUTORS if k not in live]:
+                native_backend._EXECUTORS.pop(key, None)
+                native_backend._EXECUTE_METADATA.pop(key, None)
+        gc.collect()
 
     def describe_compiled_graphs(self) -> dict[str, Any]:
         """Report the compiled graphs this rank currently holds (read-only).
@@ -2071,12 +2099,24 @@ class NeuronWorker(WorkerBase):
         import gc
         import hashlib
 
-        keys = sorted({
-            hashlib.sha256(o.cache_key.encode()).hexdigest()[:16]
-            for o in gc.get_objects()
+        outputs = [
+            o for o in gc.get_objects()
             if type(o).__name__ == "NeuronOutputCode" and isinstance(getattr(o, "cache_key", None), str)
-        })
-        return {"rank": self.rank, "graph_keys": keys}
+        ]
+        keys = sorted({hashlib.sha256(o.cache_key.encode()).hexdigest()[:16] for o in outputs})
+        # The graph key leaves out the compiler arguments. The NEFF file each restored
+        # graph resolves to (the one its Executor loads) tells which compile runs.
+        neffs = {}
+        try:
+            from libtorch_neuronx_lite.compile import native_backend
+
+            for o in outputs:
+                if getattr(o, "restored", False):
+                    path = native_backend._resolve_neff(o)[0]
+                    neffs[hashlib.sha256(o.cache_key.encode()).hexdigest()[:16]] = os.path.basename(path)
+        except Exception as e:  # report, do not fail a read-only probe
+            neffs = {"error": repr(e)}
+        return {"rank": self.rank, "graph_keys": keys, "neffs": neffs}
 
     def rank_core_id(self) -> int:
         """Return the first physical NeuronCore index behind this rank."""

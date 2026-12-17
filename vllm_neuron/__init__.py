@@ -315,6 +315,14 @@ from vllm_neuron.vllm.patches.accelerator_empty_cache_patch import (
 
 apply_accelerator_empty_cache_patch()
 
+# Lite restores a native graph's NEFF by graph alone, not by its compiler
+# arguments, so two compiles of one graph with different arguments in one NEFF
+# cache restore the first one's NEFF. See the patch module docstring.
+if envs.is_native_backend():
+    from vllm_neuron.vllm.patches.neff_args_index_patch import apply_neff_args_index_patch
+
+    apply_neff_args_index_patch()
+
 # Replica-mesh patches are installed by NeuronWorker.init_device() right before
 # it calls _init_neuron_distributed_environment_and_runtime(). That location
 # runs *after* vLLM has finished importing (avoiding the vllm.utils.torch_utils
