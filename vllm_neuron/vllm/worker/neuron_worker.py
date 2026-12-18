@@ -1990,11 +1990,12 @@ class NeuronWorker(WorkerBase):
            compiler, so it cannot trace in parallel, and a serial trace takes
            longer than a cold restart.
 
-        The old NEFFs stay loaded on the device: Lite keeps every NEFF it has
-        loaded until the process exits, and has no call to unload one. Each
-        swap to graphs not loaded before therefore adds their size (about
-        0.14 GiB per rank for the 3 screening decode graphs); the caller
-        restarts the server when the device memory reaches its limit.
+        Device memory stays flat: the Executors of graphs the new package no
+        longer has are dropped, which unloads their NEFFs. Host memory still
+        grows by about 13 MiB resident (110 MiB virtual) per NEFF loaded: the
+        collectives library allocates a topology buffer per load
+        (``ncclTopoCompute`` in libnccom 2.35) and does not free it on unload.
+        The caller restarts the server after a number of swaps.
 
         The caller resets the prefix cache afterwards (``/reset_prefix_cache``).
         Returns timings and this rank's device memory before and after.
@@ -2025,6 +2026,7 @@ class NeuronWorker(WorkerBase):
                 )
         from libtorch_neuronx_lite._compiler import _C as lite_c
 
+        finalizers = self._detach_guard_finalizers()
         self.model_runner.release_compiled_model()
         torch._dynamo.reset()
         # torch._dynamo.reset() keeps the restored backends in PrecompileContext;
@@ -2059,7 +2061,45 @@ class NeuronWorker(WorkerBase):
             "total_s": round(t_end - t0, 2),
             "device_mem_before": before,
             "device_mem_after": device_mem(),
+            "guard_finalizers_detached": finalizers,
         }
+
+    @staticmethod
+    def _detach_guard_finalizers() -> int:
+        """Detach the weakref finalizers that keep the current guards alive.
+
+        Dynamo's ``CheckFunctionManager.id_ref`` registers
+        ``weakref.finalize(obj, partial(self.invalidate, ...))`` for every
+        ID_MATCH'd object. The finalizer registry holds the callback, the bound
+        method holds the CheckFunctionManager, and that holds its whole guard
+        tree (with the stack summaries of every guard), until ``obj`` dies. The
+        guarded objects are mostly classes, which live as long as the process,
+        so every package restore would keep its guard set forever: about 84K
+        objects per rank per swap, and each swap slower because gc scans them.
+
+        Called at the start of a swap, when every CheckFunctionManager in the
+        process belongs to the graphs being replaced. The guards the swap
+        builds keep their finalizers until the next swap. Returns how many
+        finalizers were detached (0 when Dynamo's internals have changed).
+        """
+        import functools
+        import weakref
+
+        try:
+            from torch._dynamo.guards import CheckFunctionManager
+
+            invalidate = CheckFunctionManager.invalidate
+            registry = weakref.finalize._registry  # type: ignore[attr-defined]
+        except (ImportError, AttributeError) as e:
+            logger.warning("hot reload: cannot detach Dynamo guard finalizers: %s", e)
+            return 0
+        n = 0
+        for fin, info in list(registry.items()):
+            fn = info.func
+            if isinstance(fn, functools.partial) and getattr(fn.func, "__func__", None) is invalidate:
+                fin.detach()
+                n += 1
+        return n
 
     @staticmethod
     def _drop_unused_executors() -> None:
