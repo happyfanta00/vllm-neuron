@@ -1991,11 +1991,14 @@ class NeuronWorker(WorkerBase):
            longer than a cold restart.
 
         Device memory stays flat: the Executors of graphs the new package no
-        longer has are dropped, which unloads their NEFFs. Host memory still
-        grows by about 13 MiB resident (110 MiB virtual) per NEFF loaded: the
-        collectives library allocates a topology buffer per load
-        (``ncclTopoCompute`` in libnccom 2.35) and does not free it on unload.
-        The caller restarts the server after a number of swaps.
+        longer has are dropped, which unloads their NEFFs. Host memory: the
+        collectives library leaks a 110 MiB buffer per NEFF loaded (see
+        ``_neff_runs_off_main_thread``, which keeps it from becoming resident
+        memory), so the address space still grows by 110 MiB per graph loaded.
+        The memory the swap freed goes back to the system at the end
+        (``_trim_host_heap``). Measured over 20 swaps of five graphs: resident
+        memory per rank goes from 3.2 to 3.7 GiB, about 30 MiB per swap after
+        the first few.
 
         The caller resets the prefix cache afterwards (``/reset_prefix_cache``).
         Returns timings and this rank's device memory before and after.
@@ -2044,14 +2047,16 @@ class NeuronWorker(WorkerBase):
                 del names[name]
         lite_c._clear_compilation_memory_cache()
         gc.collect()
-        self.model_runner.redecorate_compiled_model()
-        t_restore = time.perf_counter()
-        tp_barrier()
-        with torch.compiler.set_stance("fail_on_recompile"):
-            self.model_runner.warmup_kv_cache_page_copy()
-            self._warmup_prefill()
-            self._warmup_decode()
+        with self._neff_runs_off_main_thread():
+            self.model_runner.redecorate_compiled_model()
+            t_restore = time.perf_counter()
+            tp_barrier()
+            with torch.compiler.set_stance("fail_on_recompile"):
+                self.model_runner.warmup_kv_cache_page_copy()
+                self._warmup_prefill()
+                self._warmup_decode()
         self._drop_unused_executors()
+        self._trim_host_heap()
         tp_barrier()
         t_end = time.perf_counter()
         return {
@@ -2100,6 +2105,74 @@ class NeuronWorker(WorkerBase):
                 fin.detach()
                 n += 1
         return n
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _neff_runs_off_main_thread():
+        """Run the NEFFs on a helper thread while active (for their first run).
+
+        Works around a leak in the collectives library (libnccom 2.35 and
+        2.36). The first run of a loaded NEFF sets up its collective
+        communication, and ``ncclTopoCompute`` then allocates a 110 MiB scratch
+        buffer (``calloc(1, 0x6dc1208)``) that it frees only on its success
+        path. With the ranks of one tensor-parallel group spread over more than
+        one device, ``neuronTopoCalculateGraphTRN2`` finds no vcore path and
+        returns an error, and the buffer is never freed.
+
+        What the lost buffer costs depends on where glibc takes it from. In the
+        main thread, a free chunk of the main heap can hold it; ``calloc`` then
+        zeroes all of it, so 110 MiB become resident for good. After a swap the
+        main heap has such chunks (the memory of the graphs just released). Any
+        other thread allocates from an arena whose heaps are 64 MiB at most, so
+        the buffer always gets its own ``mmap``: ``calloc`` leaves that
+        untouched, and pages nobody writes take no memory.
+
+        So the warmup runs of a swap, which are the first run of every graph it
+        loaded, go through one helper thread. Later runs call the Executor
+        directly again.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
+        try:
+            from libtorch_neuronx_lite.compile import native_backend
+        except ImportError:
+            yield
+            return
+        orig = native_backend._executor_for
+
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="neff-first-run") as pool:
+
+            class OffMainThread:
+                __slots__ = ("_ex",)
+
+                def __init__(self, ex):
+                    self._ex = ex
+
+                def execute(self, inputs, outputs):
+                    return pool.submit(self._ex.execute, inputs, outputs).result()
+
+            def executor_for(artifact):
+                return OffMainThread(orig(artifact))
+
+            native_backend._executor_for = executor_for
+            try:
+                yield
+            finally:
+                native_backend._executor_for = orig
+
+    @staticmethod
+    def _trim_host_heap() -> None:
+        """Give the free memory inside the glibc arenas back to the system.
+
+        A swap frees the old graphs' host objects and the package it read, but
+        glibc keeps most of that inside its arenas (about 3 GiB per rank).
+        """
+        import ctypes
+
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except (OSError, AttributeError):
+            pass
 
     @staticmethod
     def _drop_unused_executors() -> None:
