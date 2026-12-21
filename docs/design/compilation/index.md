@@ -40,6 +40,7 @@ Each bucket (sequence length × batch size combination) produces a separate NEFF
 | [How vLLM is integrated with TorchNeuron](how_vllm_is_integrated_with_torchneuron.md) | How vLLM Neuron uses the TorchNeuron `torch.compile` lowering |
 | [Compilation cache](compilation_cache.md) | Compilation cache (hit/miss, remote store) |
 | [CPU compilation](cpu_compilation.md) | Ahead-of-time CPU compilation (NEFF extraction) |
+| [Evaluation interface](evaluation_interface.md) | Build on CPU machines, measure on devices with no compile: switches, markers, messages |
 | [FX passes architecture](fx_passes_design.md) | FX passes architecture |
 | [Aliasing output rewrite pass](aliasing_output_rewrite_pass.md) | Aliasing output rewrite pass |
 | [Device rewriting FX pass](device_rewriting_fx_pass.md) | Device rewriting FX pass |
@@ -54,6 +55,7 @@ Each bucket (sequence length × batch size combination) produces a separate NEFF
 how_vllm_is_integrated_with_torchneuron
 compilation_cache
 cpu_compilation
+evaluation_interface
 fx_passes_design
 aliasing_output_rewrite_pass
 device_rewriting_fx_pass
