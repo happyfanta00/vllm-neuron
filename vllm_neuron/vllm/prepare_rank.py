@@ -70,8 +70,8 @@ logger = logging.getLogger(__name__)
 
 _PROG = "python -m vllm_neuron.vllm.prepare_rank"
 _LANES_ENV = "NEURON_LIBTORCH_PARALLEL_TRACE_WORKERS"
-# One lane traces every graph in one process, and the package it leaves misses
-# a page-copy graph at restore. Measured on the full engine as well as here.
+# One lane traces the cache page-copy graphs of every layout in one process,
+# and the package keeps those of one layout (NeuronWorker._min_trace_lanes).
 _MIN_LANES = 2
 
 
@@ -238,8 +238,8 @@ def main(argv: list[str] | None = None) -> int:
     if os.environ[_LANES_ENV].strip() == "1":
         print(
             f"{_PROG}: {_LANES_ENV}=1 is not supported. A package traced on one "
-            "lane does not cover every graph when a server restores it (also "
-            f"true for `vllm serve`). Use {_MIN_LANES} or more, or leave it unset.",
+            "lane does not cover every graph when a server restores it. "
+            f"Use {_MIN_LANES} or more, or leave it unset.",
             file=sys.stderr,
         )
         return 2

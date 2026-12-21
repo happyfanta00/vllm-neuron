@@ -61,7 +61,7 @@ from vllm_neuron.utils.hardware_config import (
 )
 from vllm_neuron.utils.phase_timing import duration_excluding_intervals
 from vllm.utils.network_utils import get_open_port
-from vllm_neuron.parallel.neuron_parallel_state import tp_barrier
+from vllm_neuron.parallel.neuron_parallel_state import tp_barrier_with_status
 from vllm_neuron.vllm.patches.shm_reader_spin_patch import (
     apply_shm_reader_spin_patch,
 )
@@ -182,6 +182,51 @@ def _apply_gil_switch_interval() -> None:
         previous,
         sys.getswitchinterval(),
     )
+
+
+class PeerRankFailedError(RuntimeError):
+    """Another rank of the TP group failed in a stage that every rank runs."""
+
+
+_TRACE_LANES_ENV = "NEURON_LIBTORCH_PARALLEL_TRACE_WORKERS"
+
+
+@contextlib.contextmanager
+def _trace_pool_lanes(num_jobs: int, min_lanes: int):
+    """Keep the trace pool at ``min_lanes`` lanes or more while it runs.
+
+    Lite takes the lane count from ``NEURON_LIBTORCH_PARALLEL_TRACE_WORKERS``
+    (default: usable vCPUs divided by the ranks of the node) and caps it at the
+    job count. Call this inside ``_trace_pool_local_world_size``, which the
+    default depends on. A lower value, set or default, is raised for the
+    duration of the pool.
+
+    Yields:
+        int: The number of lanes the pool runs.
+    """
+    from libtorch_neuronx_lite import envs as lite_envs
+
+    requested = int(getattr(lite_envs, _TRACE_LANES_ENV))
+    lanes = max(requested, min_lanes)
+    if lanes == requested:
+        yield max(1, min(lanes, num_jobs))
+        return
+    logger.warning(
+        "Trace pool: %d lane(s) requested, using %d. Trace jobs that compile "
+        "the same function must run in separate lanes, or the precompile "
+        "package keeps the graphs of only one of them.",
+        requested,
+        lanes,
+    )
+    previous = os.environ.get(_TRACE_LANES_ENV)
+    os.environ[_TRACE_LANES_ENV] = str(lanes)
+    try:
+        yield max(1, min(lanes, num_jobs))
+    finally:
+        if previous is None:
+            os.environ.pop(_TRACE_LANES_ENV, None)
+        else:
+            os.environ[_TRACE_LANES_ENV] = previous
 
 
 @contextlib.contextmanager
@@ -1326,6 +1371,28 @@ class NeuronWorker(WorkerBase):
         if should_save_compile_cache():
             save_compile_cache_artifacts()
 
+    def _tp_stage_barrier(self, failure: Exception | None, stage: str) -> None:
+        """End a stage that every rank of the TP group runs, on every rank.
+
+        A rank that failed in the stage passes its exception. It still joins
+        the barrier, so the other ranks do not wait for it until the barrier
+        times out, and then raises the exception. The other ranks learn from the
+        barrier that a rank failed and raise ``PeerRankFailedError``. Every
+        worker then answers the engine core, which stops with the error.
+
+        Raises:
+            Exception: ``failure``, when this rank failed.
+            PeerRankFailedError: when another rank failed.
+        """
+        any_failed = tp_barrier_with_status(failed=failure is not None)
+        if failure is not None:
+            raise failure
+        if any_failed:
+            raise PeerRankFailedError(
+                f"Rank {self.rank} stops: another rank failed during {stage}. "
+                "The error is in that rank's log lines."
+            )
+
     def _write_prepare_done_marker(self, compilation_elapsed: float) -> None:
         """Tell a prepare-only caller that this rank has saved its package.
 
@@ -1345,6 +1412,9 @@ class NeuronWorker(WorkerBase):
             "package_dir": os.environ.get("TORCHINDUCTOR_CACHE_DIR", ""),
             "compilation_s": round(compilation_elapsed, 3),
             "time": time.time(),
+            # The trace pool of this rank: jobs, lanes used, wall time. Absent
+            # when the pool did not run.
+            **getattr(self, "_trace_pool_stats", {}),
         }
         path = os.path.join(done_dir, f"rank_{self.rank}.json")
         with open(path + ".tmp", "w") as f:
@@ -2074,16 +2144,24 @@ class NeuronWorker(WorkerBase):
         lite_c._clear_compilation_memory_cache()
         gc.collect()
         with self._neff_runs_off_main_thread():
-            self.model_runner.redecorate_compiled_model()
+            failure = None
+            try:
+                self.model_runner.redecorate_compiled_model()
+            except Exception as e:  # noqa: BLE001 - raised again after the barrier
+                failure = e
             t_restore = time.perf_counter()
-            tp_barrier()
-            with torch.compiler.set_stance("fail_on_recompile"):
-                self.model_runner.warmup_kv_cache_page_copy()
-                self._warmup_prefill()
-                self._warmup_decode()
-        self._drop_unused_executors()
-        self._trim_host_heap()
-        tp_barrier()
+            self._tp_stage_barrier(failure, "package restore")
+            try:
+                with torch.compiler.set_stance("fail_on_recompile"):
+                    self.model_runner.warmup_kv_cache_page_copy()
+                    self._warmup_prefill()
+                    self._warmup_decode()
+            except Exception as e:  # noqa: BLE001 - raised again after the barrier
+                failure = e
+        if failure is None:
+            self._drop_unused_executors()
+            self._trim_host_heap()
+        self._tp_stage_barrier(failure, "warmup")
         t_end = time.perf_counter()
         return {
             "rank": self.rank,
@@ -2389,20 +2467,28 @@ class NeuronWorker(WorkerBase):
                     "Skipping decode graph extraction (kv_role=%s, prefill-only server)",
                     kv_cfg.kv_role if kv_cfg is not None else "kv_producer",
                 )
-            self._extract_graphs(
-                skip_prefill=skip_prefill_warmup,
-                skip_decode=skip_decode_warmup,
-                skip_encoder=skip_encoder_warmup,
-                native_compile_only=native_compile_only,
-            )
+            failure = None
+            try:
+                self._extract_graphs(
+                    skip_prefill=skip_prefill_warmup,
+                    skip_decode=skip_decode_warmup,
+                    skip_encoder=skip_encoder_warmup,
+                    native_compile_only=native_compile_only,
+                )
+            except Exception as e:  # noqa: BLE001 - raised again after the barrier
+                failure = e
             logger.info("Barrier: waiting for all ranks to finish graph extraction")
-            tp_barrier()
-            if not native_compile_only:
-                # graph.hlo -> XLA compilation. Native fork workers have
-                # already persisted their StableHLO-derived NEFFs.
-                self.model_runner.parallel_compile()
+            self._tp_stage_barrier(failure, "graph extraction")
+            failure = None
+            try:
+                if not native_compile_only:
+                    # graph.hlo -> XLA compilation. Native fork workers have
+                    # already persisted their StableHLO-derived NEFFs.
+                    self.model_runner.parallel_compile()
+            except Exception as e:  # noqa: BLE001 - raised again after the barrier
+                failure = e
             logger.info("Barrier: waiting for all ranks to finish compilation")
-            tp_barrier()
+            self._tp_stage_barrier(failure, "compilation")
 
         # Re-decorate the compiled model so a fresh wrapper loads the just-flushed
         # package and dispatches each warmup bucket, in place of a re-trace.
@@ -2951,8 +3037,12 @@ class NeuronWorker(WorkerBase):
         jobs: list[tuple],
         *,
         native_compile_only: bool = False,
+        min_lanes: int = 1,
     ) -> bool:
         """Send target-model trace jobs to the parallel-trace fork pool.
+
+        ``min_lanes`` is the least number of lanes the native pool may run (see
+        ``_min_trace_lanes``).
 
         Returns True if the pool ran. Returns False when parallel trace is
         disabled and the caller must use the in-process sequential path.
@@ -2983,11 +3073,19 @@ class NeuronWorker(WorkerBase):
                     "NEURON_COMPILE_SERVICE_SOCKET",
                     f"/tmp/neuron_compile_service_{os.getuid()}_{os.getppid()}.sock",
                 )
-                parallel_trace(
-                    jobs=jobs,
-                    parent_rank=self.rank,
-                    native_compile_only=True,
-                )
+                with _trace_pool_lanes(len(jobs), min_lanes) as lanes:
+                    t0 = time.perf_counter()
+                    parallel_trace(
+                        jobs=jobs,
+                        parent_rank=self.rank,
+                        native_compile_only=True,
+                    )
+                    # For the prepare-done marker (_write_prepare_done_marker).
+                    self._trace_pool_stats = {
+                        "trace_jobs": len(jobs),
+                        "lanes": lanes,
+                        "trace_s": round(time.perf_counter() - t0, 3),
+                    }
             else:
                 # The fork-children meta-swap the model's params/buffers, but the
                 # SPMD rank tensors live on the vLLM group objects (not the model),
@@ -3125,6 +3223,7 @@ class NeuronWorker(WorkerBase):
             )
 
         page_copy_jobs = []
+        page_copy_groups = []
         page_copy_builder = getattr(
             type(self.model_runner), "build_kv_cache_page_copy_trace_jobs", None
         )
@@ -3154,7 +3253,9 @@ class NeuronWorker(WorkerBase):
                 )
                 run_parallel_trace = False
         if run_parallel_trace and self._run_parallel_trace_jobs(
-            target_jobs, native_compile_only=native_compile_only
+            target_jobs,
+            native_compile_only=native_compile_only,
+            min_lanes=self._min_trace_lanes(len(target_jobs), len(page_copy_groups)),
         ):
             # The native pool already compiled the drafter graphs. The XLA route
             # captures them here, sequentially against ``self.device``.
@@ -3180,6 +3281,36 @@ class NeuronWorker(WorkerBase):
             self._extract_decode_graphs_sequential(decode_targets)
         if not skip_encoder:
             self._extract_encoder_graphs()
+
+    @staticmethod
+    def _min_trace_lanes(num_jobs: int, num_page_copy_groups: int) -> int:
+        """Return the least lane count that leaves a complete precompile package.
+
+        Each cache page-copy group is one compiled instance of the same module
+        class. torch names a package entry after the function (qualified name
+        and first line), so the instances share one entry, and recording an
+        entry replaces the one recorded before. Two groups traced in one lane
+        leave the graphs of one of them: the package then lacks a layout, and a
+        server that restores it traces that layout again (or stops, with
+        ``VLLM_NEURON_NO_COMPILE``). Groups in separate lanes are exported one by
+        one and merged by the parent.
+
+        The groups are the last jobs, and Lite deals jobs to lanes in turn
+        (``_partition_round_robin``), so as many lanes as groups keeps the
+        groups apart. Two lanes is the floor whenever there are two jobs: a
+        single lane has not produced a package that restores in full.
+
+        Examples:
+            >>> NeuronWorker._min_trace_lanes(7, 2)
+            2
+            >>> NeuronWorker._min_trace_lanes(9, 3)
+            3
+            >>> NeuronWorker._min_trace_lanes(1, 0)
+            1
+        """
+        if num_jobs < 2:
+            return 1
+        return max(2, num_page_copy_groups)
 
     def _has_hybrid_trace_jobs(self, native_compile_only: bool) -> bool:
         """Return whether native V2 trace jobs belong to a hybrid model.

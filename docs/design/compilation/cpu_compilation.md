@@ -86,12 +86,9 @@ machines that share (or later merge) the cache directory.
   collectives are lowered into the graph. Nothing is sent between ranks and no
   port is used.
 - **Trace lanes.** `NEURON_LIBTORCH_PARALLEL_TRACE_WORKERS`, capped at the
-  number of graphs. Unset, it is the number of CPUs in the affinity mask of the
-  process, and at least 2. Each lane is a process on about one CPU. A value of
-  1 is refused: a package traced on a single lane does not cover every graph
-  when a server restores it. The same holds for a full CPU-compile engine, where
-  the default is the vCPU count divided by the rank count, so give a TP8 engine
-  at least 16 vCPUs or set the variable.
+  number of trace jobs. Unset, it is the number of CPUs in the affinity mask of
+  the process, and at least 2. Each lane is a process on about one CPU. The
+  value 1 is refused: see [Trace lanes](#trace-lanes).
 - **Compilation.** Each rank process has its own compilation service. The NEFF
   cache is locked per graph across processes, so rank processes that run at
   the same time on one cache directory compile each graph once.
@@ -105,6 +102,26 @@ machines that share (or later merge) the cache directory.
   `torch_compile` directory in a launch script while other ranks may be running.
 - **Scope.** One replica on one node (`data_parallel_size == 1`,
   `nnodes == 1`), CPU-compile mode only. The process cannot serve.
+
+## Trace Lanes
+
+Each rank forks a pool of trace lanes. A lane is a process that traces its
+jobs one after another. `NEURON_LIBTORCH_PARALLEL_TRACE_WORKERS` sets the
+number of lanes. Unset, a full engine uses the usable vCPUs divided by the
+ranks of the node.
+
+A precompile package traced on one lane is incomplete. The KV cache page-copy
+module is compiled once for each cache layout, and torch stores the graphs of
+every instance of a function under one package entry, where a later record
+replaces an earlier one. Two layouts traced in one process leave the graphs of
+one layout. A server that restores such a package traces the other layout
+again at startup, or stops when `VLLM_NEURON_NO_COMPILE=1` is set. Layouts
+traced in separate lanes are exported one by one and merged.
+
+The engine therefore runs as many lanes as there are page-copy job groups, and
+2 at least, when the pool has two jobs or more. It raises a lower value, set or
+default, and logs a warning. A TP8 engine on fewer than 16 vCPUs gets 2 lanes
+for each rank in place of 1.
 
 ## Using Remote Cache for Production Deployments
 
