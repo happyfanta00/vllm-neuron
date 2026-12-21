@@ -109,8 +109,19 @@ With `VLLM_SERVER_DEV_MODE=1`, `POST /collective_rpc` with method
 graph of a running server with the graphs of another package. Each rank
 returns `total_s`, `device_mem_after` and `guard_finalizers_detached`, among
 other fields. `POST /reset_prefix_cache` drops the prefix cache. The caller
-puts the new model code at the code path of the server before the swap. With
-`no_compile`, a package that lacks a graph is an error.
+puts the new model code at the code path of the server before the swap.
+
+With `no_compile`, a package that lacks a graph is an error, with the same
+message as at startup. When any rank fails in a swap, every rank raises (the
+other ranks raise `PeerRankFailedError`) and the request returns HTTP 500. The
+server keeps running, but restart it before the next swap: its graphs are half
+swapped, and the executor stops reading at the first failed reply, so the
+replies of the other ranks would answer the next request.
+
+A rank that lacks one of the prefill or decode graphs fails while the other
+ranks run that graph on the device. Those ranks then fail with a device timeout
+(30 seconds) before the request returns; the missing graph is named in the log
+of the rank that lacks it.
 
 ### `prepare_rank`
 

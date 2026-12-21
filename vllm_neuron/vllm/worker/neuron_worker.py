@@ -2084,7 +2084,15 @@ class NeuronWorker(WorkerBase):
         3. Run the startup warmups once per graph. A graph the package does not
            cover raises instead of tracing here: this process has used the
            compiler, so it cannot trace in parallel, and a serial trace takes
-           longer than a cold restart.
+           longer than a cold restart. Under ``VLLM_NEURON_NO_COMPILE=1`` the
+           error is the same ``NoCompileError`` as at startup, with the rank
+           and the graph's inputs.
+
+        When any rank fails, every rank raises (``PeerRankFailedError`` on the
+        ranks that did not fail themselves) and the request returns an error.
+        Restart the server after that: the graphs are half swapped, and the
+        executor returns at the first failed reply, so the other ranks' replies
+        stay queued and would answer the next request.
 
         Device memory stays flat: the Executors of graphs the new package no
         longer has are dropped, which unloads their NEFFs. Host memory: the
@@ -2099,14 +2107,75 @@ class NeuronWorker(WorkerBase):
         The caller resets the prefix cache afterwards (``/reset_prefix_cache``).
         Returns timings and this rank's device memory before and after.
         """
-        import gc
-        import shutil
-
         def device_mem() -> int:
             return _rank_device_memory_bytes(self.rank_core_id())
 
         t0 = time.perf_counter()
         before = device_mem()
+        # Every rank joins every barrier below, whatever happened to it before:
+        # a rank that raised early would leave the others waiting for it.
+        failure = None
+        finalizers = 0
+        try:
+            finalizers = self._drop_compiled_graphs(package_dir)
+        except Exception as e:  # noqa: BLE001 - raised again after the barrier
+            failure = e
+        # Under VLLM_NEURON_NO_COMPILE=1 the backend refuses the trace itself
+        # and names the rank and the graph's inputs (NoCompileError). The
+        # stance would fail first, with a message that has neither.
+        from vllm_neuron.vllm.patches.build_measure_patch import no_compile
+
+        stance = "default" if no_compile() else "fail_on_recompile"
+        with self._neff_runs_off_main_thread():
+            if failure is None:
+                try:
+                    self.model_runner.redecorate_compiled_model()
+                except Exception as e:  # noqa: BLE001 - raised again after the barrier
+                    failure = e
+            t_restore = time.perf_counter()
+            self._tp_stage_barrier(failure, "package restore")
+            # The page-copy graphs run on this rank alone. The prefill and decode
+            # graphs have collectives: with a rank missing they end in a device
+            # timeout on the others. So stop here first when a rank has failed.
+            try:
+                with torch.compiler.set_stance(stance):
+                    self.model_runner.warmup_kv_cache_page_copy()
+            except Exception as e:  # noqa: BLE001 - raised again after the barrier
+                failure = e
+            self._tp_stage_barrier(failure, "page-copy warmup")
+            try:
+                with torch.compiler.set_stance(stance):
+                    self._warmup_prefill()
+                    self._warmup_decode()
+            except Exception as e:  # noqa: BLE001 - raised again after the barrier
+                failure = e
+        if failure is None:
+            self._drop_unused_executors()
+            self._trim_host_heap()
+        self._tp_stage_barrier(failure, "warmup")
+        t_end = time.perf_counter()
+        return {
+            "rank": self.rank,
+            "restore_s": round(t_restore - t0, 2),
+            "warmup_s": round(t_end - t_restore, 2),
+            "total_s": round(t_end - t0, 2),
+            "device_mem_before": before,
+            "device_mem_after": device_mem(),
+            "guard_finalizers_detached": finalizers,
+        }
+
+    def _drop_compiled_graphs(self, package_dir: str) -> int:
+        """Put the new package in place and drop every reference to the old graphs.
+
+        The first half of ``hot_reload_graphs``. Returns the number of guard
+        finalizers detached.
+
+        Raises:
+            FileNotFoundError: ``package_dir`` has no package for this rank.
+        """
+        import gc
+        import shutil
+
         if package_dir:
             here = os.environ["TORCHINDUCTOR_CACHE_DIR"]
             rank_rel = os.path.relpath(here, os.path.dirname(os.path.dirname(os.path.dirname(here))))
@@ -2126,6 +2195,7 @@ class NeuronWorker(WorkerBase):
         from libtorch_neuronx_lite._compiler import _C as lite_c
 
         finalizers = self._detach_guard_finalizers()
+        self._uninstall_restored_entries()
         self.model_runner.release_compiled_model()
         torch._dynamo.reset()
         # torch._dynamo.reset() keeps the restored backends in PrecompileContext;
@@ -2143,35 +2213,53 @@ class NeuronWorker(WorkerBase):
                 del names[name]
         lite_c._clear_compilation_memory_cache()
         gc.collect()
-        with self._neff_runs_off_main_thread():
-            failure = None
-            try:
-                self.model_runner.redecorate_compiled_model()
-            except Exception as e:  # noqa: BLE001 - raised again after the barrier
-                failure = e
-            t_restore = time.perf_counter()
-            self._tp_stage_barrier(failure, "package restore")
-            try:
-                with torch.compiler.set_stance("fail_on_recompile"):
-                    self.model_runner.warmup_kv_cache_page_copy()
-                    self._warmup_prefill()
-                    self._warmup_decode()
-            except Exception as e:  # noqa: BLE001 - raised again after the barrier
-                failure = e
-        if failure is None:
-            self._drop_unused_executors()
-            self._trim_host_heap()
-        self._tp_stage_barrier(failure, "warmup")
-        t_end = time.perf_counter()
-        return {
-            "rank": self.rank,
-            "restore_s": round(t_restore - t0, 2),
-            "warmup_s": round(t_end - t_restore, 2),
-            "total_s": round(t_end - t0, 2),
-            "device_mem_before": before,
-            "device_mem_after": device_mem(),
-            "guard_finalizers_detached": finalizers,
-        }
+        return finalizers
+
+    @staticmethod
+    def _uninstall_restored_entries() -> int:
+        """Take the restored package entries off every function that has them.
+
+        A package restore puts its guarded code on the code object of the
+        function it was compiled from. Only the next restore for the same
+        function takes it off (``CompilePackage.install`` starts with
+        ``uninstall``), and ``torch._dynamo.reset`` does not. So when the new
+        package has no entry for a function, the old guarded code would stay,
+        its guards would still pass, and it would call a compiled function
+        this swap has removed: a ``NameError`` in place of the trace the
+        missing graph needs, and under ``VLLM_NEURON_NO_COMPILE=1`` in place
+        of the error that names the graph.
+
+        Called at the start of a swap, while the wrappers still hold their
+        packages. Returns the number of code objects cleared (0 when Dynamo's
+        internals have changed; the swap then behaves as before).
+        """
+        import gc
+
+        try:
+            from torch._C._dynamo.eval_frame import _reset_precompile_entries
+            from torch._dynamo.package import CompilePackage, _lookup_code
+        except ImportError as e:
+            logger.warning("hot reload: cannot uninstall the restored package entries: %s", e)
+            return 0
+        codes = set()
+        for obj in gc.get_objects():
+            if not isinstance(obj, CompilePackage):
+                continue
+            fn = getattr(obj, "_innermost_fn", None)
+            if fn is not None and hasattr(fn, "__code__"):
+                codes.add(fn.__code__)
+            # The same targets as CompilePackage.install: the entry's own code,
+            # or the code its ``code_source`` names.
+            for code, entry in (getattr(obj, "_codes", None) or {}).items():
+                codes.add(code)
+                if getattr(entry, "code_source", None):
+                    try:
+                        codes.add(_lookup_code(entry))
+                    except Exception:  # noqa: BLE001 - the function is gone; so are its entries
+                        pass
+        for code in codes:
+            _reset_precompile_entries(code)
+        return len(codes)
 
     @staticmethod
     def _detach_guard_finalizers() -> int:
