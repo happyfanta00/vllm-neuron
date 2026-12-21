@@ -323,6 +323,14 @@ if envs.is_native_backend():
 
     apply_neff_args_index_patch()
 
+    # Build on one machine, measure on another: package directories named by rank
+    # (VLLM_NEURON_PRECOMPILE_DIR_BY_RANK) and no-compile mode (VLLM_NEURON_NO_COMPILE).
+    # Both off by default. Installed after the neff-args patch so the no-compile check
+    # runs first. See the patch module docstring.
+    from vllm_neuron.vllm.patches.build_measure_patch import apply_build_measure_patches
+
+    apply_build_measure_patches()
+
 # Replica-mesh patches are installed by NeuronWorker.init_device() right before
 # it calls _init_neuron_distributed_environment_and_runtime(). That location
 # runs *after* vLLM has finished importing (avoiding the vllm.utils.torch_utils

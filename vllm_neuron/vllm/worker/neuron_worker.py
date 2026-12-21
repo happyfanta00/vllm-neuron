@@ -1326,6 +1326,32 @@ class NeuronWorker(WorkerBase):
         if should_save_compile_cache():
             save_compile_cache_artifacts()
 
+    def _write_prepare_done_marker(self, compilation_elapsed: float) -> None:
+        """Tell a prepare-only caller that this rank has saved its package.
+
+        With ``VLLM_NEURON_PREPARE_DONE_DIR`` set (CPU-compile builds), each rank
+        writes ``rank_<k>.json`` there after the package save, the last step that
+        writes build artifacts. The caller stops the server once every rank has
+        written one, instead of waiting for the API server to come up.
+        """
+        done_dir = os.environ.get("VLLM_NEURON_PREPARE_DONE_DIR")
+        if not done_dir:
+            return
+        import json
+
+        os.makedirs(done_dir, exist_ok=True)
+        info = {
+            "rank": self.rank,
+            "package_dir": os.environ.get("TORCHINDUCTOR_CACHE_DIR", ""),
+            "compilation_s": round(compilation_elapsed, 3),
+            "time": time.time(),
+        }
+        path = os.path.join(done_dir, f"rank_{self.rank}.json")
+        with open(path + ".tmp", "w") as f:
+            json.dump(info, f)
+        os.replace(path + ".tmp", path)
+        logger.info("Prepare-only: rank %d wrote %s", self.rank, path)
+
     def _get_local_worker_count(self) -> int:
         """Return number of worker processes sharing host memory on this node."""
         return max(self.vllm_config.parallel_config.local_world_size, 1)
@@ -2463,6 +2489,7 @@ class NeuronWorker(WorkerBase):
         # bucket. Native backend and caching-precompile only. A later warm start
         # loads the package automatically, so no explicit load call runs.
         self._save_compile_cache_artifacts()
+        self._write_prepare_done_marker(compilation_elapsed)
 
         num_batched_tokens_buckets = (
             self.model_runner.neuron_config.num_batched_tokens_buckets
