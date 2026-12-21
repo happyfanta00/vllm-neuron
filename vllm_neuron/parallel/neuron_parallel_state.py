@@ -1169,6 +1169,12 @@ def init_neuron_distributed_environment(
     # every group (Neuron + vLLM-internal) declares its full replica mesh.
     _install_mesh_patches()
 
+    # A single-rank build (vllm_neuron.vllm.prepare_rank) has no other rank to
+    # rendezvous with: create every group without peers. Off in every other run.
+    from vllm_neuron.parallel import peerless
+
+    peerless.install()
+
     # 1. vLLM distributed init (dist.init_process_group + _WORLD)
     init_distributed_environment(
         world_size=world_size,
@@ -2067,6 +2073,10 @@ def world_barrier(timeout: timedelta | None = None):
     PrivateUse1HooksInterface is not registered. This helper goes directly
     to the gloo cpu_group on the world coordinator, skipping that codepath.
     """
+    from vllm_neuron.parallel import peerless
+
+    if peerless.enabled():
+        return  # a single-rank build has no other rank to wait for
     from vllm.distributed.parallel_state import get_world_group
 
     timeout = timeout or _default_barrier_timeout()
@@ -2083,6 +2093,10 @@ def tp_barrier(timeout: timedelta | None = None):
     correct scope for graph capture and compilation coordination, since
     each TP group (one model replica) captures and compiles independently.
     """
+    from vllm_neuron.parallel import peerless
+
+    if peerless.enabled():
+        return  # a single-rank build has no other rank to wait for
     from vllm.distributed.parallel_state import get_tp_group
 
     timeout = timeout or _default_barrier_timeout()
