@@ -61,7 +61,7 @@ from vllm_neuron.utils.hardware_config import (
 )
 from vllm_neuron.utils.phase_timing import duration_excluding_intervals
 from vllm.utils.network_utils import get_open_port
-from vllm_neuron.parallel.neuron_parallel_state import tp_barrier
+from vllm_neuron.parallel.neuron_parallel_state import tp_barrier_with_status
 from vllm_neuron.vllm.patches.shm_reader_spin_patch import (
     apply_shm_reader_spin_patch,
 )
@@ -72,6 +72,41 @@ from vllm_neuron.vllm.worker.neuron_profiler import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _rank_device_memory_bytes(logical_core: int) -> int:
+    """Device memory in use behind one logical NeuronCore, from the driver's sysfs.
+
+    With LNC2 a logical core spans 2 physical cores; sum both. Returns -1 when
+    the counters are absent (CPU modes).
+    """
+    lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
+    per_device = 8 // lnc
+    device, local = divmod(logical_core, per_device)
+    total = 0
+    for physical in range(local * lnc, local * lnc + lnc):
+        path = (
+            f"/sys/devices/virtual/neuron_device/neuron{device}/neuron_core{physical}"
+            "/stats/memory_usage/device_mem/total"
+        )
+        try:
+            with open(path) as f:
+                total += int(f.read().split()[0])
+        except (OSError, ValueError):
+            return -1
+    return total
+
+
+def cpu_compile_placeholder_device() -> bool:
+    """Return True when CPU-compile mode traces on placeholder Neuron tensors.
+
+    Set ``VLLM_NEURON_CPU_COMPILE_PLACEHOLDER_DEVICE=1`` together with
+    ``VLLM_NEURON_CPU_COMPILE=1`` and the device server's
+    ``NEURON_VISIBLE_DEVICES`` to prepare both the NEFFs and the precompile
+    packages of a device server on a machine without Neuron devices.
+    """
+    return os.environ.get("VLLM_NEURON_CPU_COMPILE_PLACEHOLDER_DEVICE", "0") == "1"
+
 
 # The neuronx-cc limit of a DMA offset (HWAPOffset, uint32, in bytes), and the margin that the
 # stacked GK KV cap keeps below it.
@@ -147,6 +182,51 @@ def _apply_gil_switch_interval() -> None:
         previous,
         sys.getswitchinterval(),
     )
+
+
+class PeerRankFailedError(RuntimeError):
+    """Another rank of the TP group failed in a stage that every rank runs."""
+
+
+_TRACE_LANES_ENV = "NEURON_LIBTORCH_PARALLEL_TRACE_WORKERS"
+
+
+@contextlib.contextmanager
+def _trace_pool_lanes(num_jobs: int, min_lanes: int):
+    """Keep the trace pool at ``min_lanes`` lanes or more while it runs.
+
+    Lite takes the lane count from ``NEURON_LIBTORCH_PARALLEL_TRACE_WORKERS``
+    (default: usable vCPUs divided by the ranks of the node) and caps it at the
+    job count. Call this inside ``_trace_pool_local_world_size``, which the
+    default depends on. A lower value, set or default, is raised for the
+    duration of the pool.
+
+    Yields:
+        int: The number of lanes the pool runs.
+    """
+    from libtorch_neuronx_lite import envs as lite_envs
+
+    requested = int(getattr(lite_envs, _TRACE_LANES_ENV))
+    lanes = max(requested, min_lanes)
+    if lanes == requested:
+        yield max(1, min(lanes, num_jobs))
+        return
+    logger.warning(
+        "Trace pool: %d lane(s) requested, using %d. Trace jobs that compile "
+        "the same function must run in separate lanes, or the precompile "
+        "package keeps the graphs of only one of them.",
+        requested,
+        lanes,
+    )
+    previous = os.environ.get(_TRACE_LANES_ENV)
+    os.environ[_TRACE_LANES_ENV] = str(lanes)
+    try:
+        yield max(1, min(lanes, num_jobs))
+    finally:
+        if previous is None:
+            os.environ.pop(_TRACE_LANES_ENV, None)
+        else:
+            os.environ[_TRACE_LANES_ENV] = previous
 
 
 @contextlib.contextmanager
@@ -808,7 +888,16 @@ class NeuronWorker(WorkerBase):
         if envs.VLLM_NEURON_CPU_MODE:
             self.device = torch.device("cpu")
         elif envs.VLLM_NEURON_CPU_COMPILE:
-            self.device = torch.device("meta")
+            if cpu_compile_placeholder_device():
+                # Trace on placeholder Neuron tensors (Lite compile-only mode:
+                # no runtime, no device memory) instead of meta tensors. The
+                # precompile package guards record each tensor's device, so
+                # only a trace on neuron:<local rank>, as on the device
+                # server, gives packages the device server can restore.
+                os.environ["NEURON_LIBTORCH_COMPILE_ONLY"] = "1"
+                self.device = torch.device(f"neuron:{self.local_rank}")
+            else:
+                self.device = torch.device("meta")
 
         # Install replica-mesh patches before any process group is created.
         # Deferred from plugin-load time (vllm_neuron/__init__.py) because
@@ -1075,6 +1164,15 @@ class NeuronWorker(WorkerBase):
             first = dp_index * num_local_ranks
             local_ranks = range(first, first + num_local_ranks)
             os.environ["NEURON_VISIBLE_DEVICES"] = ",".join(str(c) for c in local_ranks)
+        elif envs.VLLM_NEURON_CPU_COMPILE:
+            # CPU-compile with the device server's NEURON_VISIBLE_DEVICES: give
+            # each rank the core the device server will give it. No device is
+            # opened; Lite names the per-rank precompile package directory after
+            # NEURON_RT_VISIBLE_CORES ("cores_<N>"), so the device server then
+            # finds and restores the packages this run saves instead of tracing
+            # every graph again.
+            visible_devices = self._get_visible_devices()
+            os.environ["NEURON_RT_VISIBLE_CORES"] = f"{visible_devices[self.local_rank]}"
 
         # --- Distributed environment init -----------------------------------
         parallel_config = vllm_config.parallel_config
@@ -1272,6 +1370,57 @@ class NeuronWorker(WorkerBase):
 
         if should_save_compile_cache():
             save_compile_cache_artifacts()
+
+    def _tp_stage_barrier(self, failure: Exception | None, stage: str) -> None:
+        """End a stage that every rank of the TP group runs, on every rank.
+
+        A rank that failed in the stage passes its exception. It still joins
+        the barrier, so the other ranks do not wait for it until the barrier
+        times out, and then raises the exception. The other ranks learn from the
+        barrier that a rank failed and raise ``PeerRankFailedError``. Every
+        worker then answers the engine core, which stops with the error.
+
+        Raises:
+            Exception: ``failure``, when this rank failed.
+            PeerRankFailedError: when another rank failed.
+        """
+        any_failed = tp_barrier_with_status(failed=failure is not None)
+        if failure is not None:
+            raise failure
+        if any_failed:
+            raise PeerRankFailedError(
+                f"Rank {self.rank} stops: another rank failed during {stage}. "
+                "The error is in that rank's log lines."
+            )
+
+    def _write_prepare_done_marker(self, compilation_elapsed: float) -> None:
+        """Tell a prepare-only caller that this rank has saved its package.
+
+        With ``VLLM_NEURON_PREPARE_DONE_DIR`` set (CPU-compile builds), each rank
+        writes ``rank_<k>.json`` there after the package save, the last step that
+        writes build artifacts. The caller stops the server once every rank has
+        written one, instead of waiting for the API server to come up.
+        """
+        done_dir = os.environ.get("VLLM_NEURON_PREPARE_DONE_DIR")
+        if not done_dir:
+            return
+        import json
+
+        os.makedirs(done_dir, exist_ok=True)
+        info = {
+            "rank": self.rank,
+            "package_dir": os.environ.get("TORCHINDUCTOR_CACHE_DIR", ""),
+            "compilation_s": round(compilation_elapsed, 3),
+            "time": time.time(),
+            # The trace pool of this rank: jobs, lanes used, wall time. Absent
+            # when the pool did not run.
+            **getattr(self, "_trace_pool_stats", {}),
+        }
+        path = os.path.join(done_dir, f"rank_{self.rank}.json")
+        with open(path + ".tmp", "w") as f:
+            json.dump(info, f)
+        os.replace(path + ".tmp", path)
+        logger.info("Prepare-only: rank %d wrote %s", self.rank, path)
 
     def _get_local_worker_count(self) -> int:
         """Return number of worker processes sharing host memory on this node."""
@@ -1888,6 +2037,11 @@ class NeuronWorker(WorkerBase):
             ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
         # Delegate to model runner to initialize KV cache
         self.model_runner.initialize_kv_cache(kv_cache_config)
+        # The precompile package guards read the bound caches, so the runner
+        # restores the package only now. See _compile_forward_adapter.
+        restore = getattr(self.model_runner, "restore_deferred_package", None)
+        if restore is not None and restore():
+            logger.info("Compiled the forward adapter again to restore the precompile package.")
 
     @_add_headroom_guidance_to_hbm_errors
     # warmup and compilation: this is what compiles, so it sets the mode the lane compiled in
@@ -1908,6 +2062,370 @@ class NeuronWorker(WorkerBase):
 
             populate_host_tiers(get_kv_transfer_group())
         return compilation_times
+
+    # The package guards record the grad mode the lanes compiled in.
+    @in_lane_grad_mode
+    def hot_reload_graphs(self, package_dir: str = "") -> dict[str, Any]:
+        """Swap every compiled graph for the ones in a precompile package, in place.
+
+        For the resident screening engine (``/collective_rpc`` with
+        ``{"method": "hot_reload_graphs"}``; every rank runs it). Weights, the KV
+        cache and the process groups stay; only the compiled graphs change.
+
+        1. With ``package_dir``, replace this rank's Dynamo package with the one
+           in ``package_dir``: the ``neuron/torch_compile`` directory of a
+           CPU-compile run with the same configuration and ``VLLM_CACHE_ROOT``
+           path, so it holds this server's fingerprint directory. Its NEFFs must
+           already be in this server's NEFF cache. Without ``package_dir``,
+           restore the package already in place.
+        2. Drop every reference to the old compiled graphs, then compile the
+           wrappers again: they restore the package from disk and load its
+           NEFFs.
+        3. Run the startup warmups once per graph. A graph the package does not
+           cover raises instead of tracing here: this process has used the
+           compiler, so it cannot trace in parallel, and a serial trace takes
+           longer than a cold restart. Under ``VLLM_NEURON_NO_COMPILE=1`` the
+           error is the same ``NoCompileError`` as at startup, with the rank
+           and the graph's inputs.
+
+        When any rank fails, every rank raises (``PeerRankFailedError`` on the
+        ranks that did not fail themselves) and the request returns an error.
+        Restart the server after that: the graphs are half swapped, and the
+        executor returns at the first failed reply, so the other ranks' replies
+        stay queued and would answer the next request.
+
+        Device memory stays flat: the Executors of graphs the new package no
+        longer has are dropped, which unloads their NEFFs. Host memory: the
+        collectives library leaks a 110 MiB buffer per NEFF loaded (see
+        ``_neff_runs_off_main_thread``, which keeps it from becoming resident
+        memory), so the address space still grows by 110 MiB per graph loaded.
+        The memory the swap freed goes back to the system at the end
+        (``_trim_host_heap``). Measured over 20 swaps of five graphs: resident
+        memory per rank goes from 3.2 to 3.7 GiB, about 30 MiB per swap after
+        the first few.
+
+        The caller resets the prefix cache afterwards (``/reset_prefix_cache``).
+        Returns timings and this rank's device memory before and after.
+        """
+        def device_mem() -> int:
+            return _rank_device_memory_bytes(self.rank_core_id())
+
+        t0 = time.perf_counter()
+        before = device_mem()
+        # Every rank joins every barrier below, whatever happened to it before:
+        # a rank that raised early would leave the others waiting for it.
+        failure = None
+        finalizers = 0
+        try:
+            finalizers = self._drop_compiled_graphs(package_dir)
+        except Exception as e:  # noqa: BLE001 - raised again after the barrier
+            failure = e
+        # Under VLLM_NEURON_NO_COMPILE=1 the backend refuses the trace itself
+        # and names the rank and the graph's inputs (NoCompileError). The
+        # stance would fail first, with a message that has neither.
+        from vllm_neuron.vllm.patches.build_measure_patch import no_compile
+
+        stance = "default" if no_compile() else "fail_on_recompile"
+        with self._neff_runs_off_main_thread():
+            if failure is None:
+                try:
+                    self.model_runner.redecorate_compiled_model()
+                except Exception as e:  # noqa: BLE001 - raised again after the barrier
+                    failure = e
+            t_restore = time.perf_counter()
+            self._tp_stage_barrier(failure, "package restore")
+            # The page-copy graphs run on this rank alone. The prefill and decode
+            # graphs have collectives: with a rank missing they end in a device
+            # timeout on the others. So stop here first when a rank has failed.
+            try:
+                with torch.compiler.set_stance(stance):
+                    self.model_runner.warmup_kv_cache_page_copy()
+            except Exception as e:  # noqa: BLE001 - raised again after the barrier
+                failure = e
+            self._tp_stage_barrier(failure, "page-copy warmup")
+            try:
+                with torch.compiler.set_stance(stance):
+                    self._warmup_prefill()
+                    self._warmup_decode()
+            except Exception as e:  # noqa: BLE001 - raised again after the barrier
+                failure = e
+        if failure is None:
+            self._drop_unused_executors()
+            self._trim_host_heap()
+        self._tp_stage_barrier(failure, "warmup")
+        t_end = time.perf_counter()
+        return {
+            "rank": self.rank,
+            "restore_s": round(t_restore - t0, 2),
+            "warmup_s": round(t_end - t_restore, 2),
+            "total_s": round(t_end - t0, 2),
+            "device_mem_before": before,
+            "device_mem_after": device_mem(),
+            "guard_finalizers_detached": finalizers,
+        }
+
+    def _drop_compiled_graphs(self, package_dir: str) -> int:
+        """Put the new package in place and drop every reference to the old graphs.
+
+        The first half of ``hot_reload_graphs``. Returns the number of guard
+        finalizers detached.
+
+        Raises:
+            FileNotFoundError: ``package_dir`` has no package for this rank.
+        """
+        import gc
+        import shutil
+
+        if package_dir:
+            here = os.environ["TORCHINDUCTOR_CACHE_DIR"]
+            rank_rel = os.path.relpath(here, os.path.dirname(os.path.dirname(os.path.dirname(here))))
+            src = os.path.join(package_dir, rank_rel)
+            if not os.path.isdir(os.path.join(src, "dynamo")):
+                raise FileNotFoundError(f"No package for this rank at {src}")
+            dst = os.path.join(here, "dynamo")
+            if os.path.isdir(dst):
+                os.rename(dst, f"{dst}.old.{int(time.time() * 1000)}")
+            shutil.copytree(os.path.join(src, "dynamo"), dst)
+            if os.path.isdir(os.path.join(src, "aotautograd")):
+                shutil.copytree(
+                    os.path.join(src, "aotautograd"),
+                    os.path.join(here, "aotautograd"),
+                    dirs_exist_ok=True,
+                )
+        from libtorch_neuronx_lite._compiler import _C as lite_c
+
+        finalizers = self._detach_guard_finalizers()
+        self._uninstall_restored_entries()
+        self.model_runner.release_compiled_model()
+        torch._dynamo.reset()
+        # torch._dynamo.reset() keeps the restored backends in PrecompileContext;
+        # drop them too, or every swap keeps the previous graphs' host objects.
+        from torch._dynamo.precompile_context import PrecompileContext
+
+        PrecompileContext.clear()
+        # A package install also binds each compiled function as a global
+        # (``__compiled_fn_<n>_<uuid>``) of the module its code comes from.
+        for module in list(sys.modules.values()):
+            names = getattr(module, "__dict__", None)
+            if not isinstance(names, dict):
+                continue
+            for name in [n for n in names if isinstance(n, str) and n.startswith("__compiled_fn_")]:
+                del names[name]
+        lite_c._clear_compilation_memory_cache()
+        gc.collect()
+        return finalizers
+
+    @staticmethod
+    def _uninstall_restored_entries() -> int:
+        """Take the restored package entries off every function that has them.
+
+        A package restore puts its guarded code on the code object of the
+        function it was compiled from. Only the next restore for the same
+        function takes it off (``CompilePackage.install`` starts with
+        ``uninstall``), and ``torch._dynamo.reset`` does not. So when the new
+        package has no entry for a function, the old guarded code would stay,
+        its guards would still pass, and it would call a compiled function
+        this swap has removed: a ``NameError`` in place of the trace the
+        missing graph needs, and under ``VLLM_NEURON_NO_COMPILE=1`` in place
+        of the error that names the graph.
+
+        Called at the start of a swap, while the wrappers still hold their
+        packages. Returns the number of code objects cleared (0 when Dynamo's
+        internals have changed; the swap then behaves as before).
+        """
+        import gc
+
+        try:
+            from torch._C._dynamo.eval_frame import _reset_precompile_entries
+            from torch._dynamo.package import CompilePackage, _lookup_code
+        except ImportError as e:
+            logger.warning("hot reload: cannot uninstall the restored package entries: %s", e)
+            return 0
+        codes = set()
+        for obj in gc.get_objects():
+            if not isinstance(obj, CompilePackage):
+                continue
+            fn = getattr(obj, "_innermost_fn", None)
+            if fn is not None and hasattr(fn, "__code__"):
+                codes.add(fn.__code__)
+            # The same targets as CompilePackage.install: the entry's own code,
+            # or the code its ``code_source`` names.
+            for code, entry in (getattr(obj, "_codes", None) or {}).items():
+                codes.add(code)
+                if getattr(entry, "code_source", None):
+                    try:
+                        codes.add(_lookup_code(entry))
+                    except Exception:  # noqa: BLE001 - the function is gone; so are its entries
+                        pass
+        for code in codes:
+            _reset_precompile_entries(code)
+        return len(codes)
+
+    @staticmethod
+    def _detach_guard_finalizers() -> int:
+        """Detach the weakref finalizers that keep the current guards alive.
+
+        Dynamo's ``CheckFunctionManager.id_ref`` registers
+        ``weakref.finalize(obj, partial(self.invalidate, ...))`` for every
+        ID_MATCH'd object. The finalizer registry holds the callback, the bound
+        method holds the CheckFunctionManager, and that holds its whole guard
+        tree (with the stack summaries of every guard), until ``obj`` dies. The
+        guarded objects are mostly classes, which live as long as the process,
+        so every package restore would keep its guard set forever: about 84K
+        objects per rank per swap, and each swap slower because gc scans them.
+
+        Called at the start of a swap, when every CheckFunctionManager in the
+        process belongs to the graphs being replaced. The guards the swap
+        builds keep their finalizers until the next swap. Returns how many
+        finalizers were detached (0 when Dynamo's internals have changed).
+        """
+        import functools
+        import weakref
+
+        try:
+            from torch._dynamo.guards import CheckFunctionManager
+
+            invalidate = CheckFunctionManager.invalidate
+            registry = weakref.finalize._registry  # type: ignore[attr-defined]
+        except (ImportError, AttributeError) as e:
+            logger.warning("hot reload: cannot detach Dynamo guard finalizers: %s", e)
+            return 0
+        n = 0
+        for fin, info in list(registry.items()):
+            fn = info.func
+            if isinstance(fn, functools.partial) and getattr(fn.func, "__func__", None) is invalidate:
+                fin.detach()
+                n += 1
+        return n
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _neff_runs_off_main_thread():
+        """Run the NEFFs on a helper thread while active (for their first run).
+
+        Works around a leak in the collectives library (libnccom 2.35 and
+        2.36). The first run of a loaded NEFF sets up its collective
+        communication, and ``ncclTopoCompute`` then allocates a 110 MiB scratch
+        buffer (``calloc(1, 0x6dc1208)``) that it frees only on its success
+        path. With the ranks of one tensor-parallel group spread over more than
+        one device, ``neuronTopoCalculateGraphTRN2`` finds no vcore path and
+        returns an error, and the buffer is never freed.
+
+        What the lost buffer costs depends on where glibc takes it from. In the
+        main thread, a free chunk of the main heap can hold it; ``calloc`` then
+        zeroes all of it, so 110 MiB become resident for good. After a swap the
+        main heap has such chunks (the memory of the graphs just released). Any
+        other thread allocates from an arena whose heaps are 64 MiB at most, so
+        the buffer always gets its own ``mmap``: ``calloc`` leaves that
+        untouched, and pages nobody writes take no memory.
+
+        So the warmup runs of a swap, which are the first run of every graph it
+        loaded, go through one helper thread. Later runs call the Executor
+        directly again.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
+        try:
+            from libtorch_neuronx_lite.compile import native_backend
+        except ImportError:
+            yield
+            return
+        orig = native_backend._executor_for
+
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="neff-first-run") as pool:
+
+            class OffMainThread:
+                __slots__ = ("_ex",)
+
+                def __init__(self, ex):
+                    self._ex = ex
+
+                def execute(self, inputs, outputs):
+                    return pool.submit(self._ex.execute, inputs, outputs).result()
+
+            def executor_for(artifact):
+                return OffMainThread(orig(artifact))
+
+            native_backend._executor_for = executor_for
+            try:
+                yield
+            finally:
+                native_backend._executor_for = orig
+
+    @staticmethod
+    def _trim_host_heap() -> None:
+        """Give the free memory inside the glibc arenas back to the system.
+
+        A swap frees the old graphs' host objects and the package it read, but
+        glibc keeps most of that inside its arenas (about 3 GiB per rank).
+        """
+        import ctypes
+
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except (OSError, AttributeError):
+            pass
+
+    @staticmethod
+    def _drop_unused_executors() -> None:
+        """Drop the Lite Executors of graphs that no live compiled graph uses.
+
+        The native backend keeps one Executor (and its loaded NEFF) per graph
+        cache_key for the life of the process. After a swap the graphs the new
+        package no longer has would stay loaded; dropping their Executors lets
+        the runtime unload those NEFFs. A graph the new package keeps reuses its
+        Executor, and one that names another NEFF for the same cache_key is
+        rebuilt by the neff-args index patch.
+        """
+        import gc
+
+        try:
+            from libtorch_neuronx_lite.compile import native_backend
+        except ImportError:
+            return
+        live = {
+            o.cache_key for o in gc.get_objects()
+            if type(o).__name__ == "NeuronOutputCode" and isinstance(getattr(o, "cache_key", None), str)
+        }
+        with native_backend._EXECUTORS_LOCK:
+            for key in [k for k in native_backend._EXECUTORS if k not in live]:
+                native_backend._EXECUTORS.pop(key, None)
+                native_backend._EXECUTE_METADATA.pop(key, None)
+        gc.collect()
+
+    def describe_compiled_graphs(self) -> dict[str, Any]:
+        """Report the compiled graphs this rank currently holds (read-only).
+
+        For checking a graph swap (``/collective_rpc``): one SHA-256 prefix per
+        Lite backend output in memory. The Lite cache key is derived from the
+        lowered graph, so a changed graph has a different key. Two servers that
+        hold the same graphs report the same set.
+        """
+        import gc
+        import hashlib
+
+        outputs = [
+            o for o in gc.get_objects()
+            if type(o).__name__ == "NeuronOutputCode" and isinstance(getattr(o, "cache_key", None), str)
+        ]
+        keys = sorted({hashlib.sha256(o.cache_key.encode()).hexdigest()[:16] for o in outputs})
+        # The graph key leaves out the compiler arguments. The NEFF file each restored
+        # graph resolves to (the one its Executor loads) tells which compile runs.
+        neffs = {}
+        try:
+            from libtorch_neuronx_lite.compile import native_backend
+
+            for o in outputs:
+                if getattr(o, "restored", False):
+                    path = native_backend._resolve_neff(o)[0]
+                    neffs[hashlib.sha256(o.cache_key.encode()).hexdigest()[:16]] = os.path.basename(path)
+        except Exception as e:  # report, do not fail a read-only probe
+            neffs = {"error": repr(e)}
+        return {"rank": self.rank, "graph_keys": keys, "neffs": neffs}
+
+    def rank_core_id(self) -> int:
+        """Return the first physical NeuronCore index behind this rank."""
+        return int(os.environ.get("NEURON_RT_VISIBLE_CORES", "0").split("-")[0].split(",")[0])
 
     def _compile_or_warm_up_model(self) -> CompilationTimes:
         """
@@ -2037,20 +2555,28 @@ class NeuronWorker(WorkerBase):
                     "Skipping decode graph extraction (kv_role=%s, prefill-only server)",
                     kv_cfg.kv_role if kv_cfg is not None else "kv_producer",
                 )
-            self._extract_graphs(
-                skip_prefill=skip_prefill_warmup,
-                skip_decode=skip_decode_warmup,
-                skip_encoder=skip_encoder_warmup,
-                native_compile_only=native_compile_only,
-            )
+            failure = None
+            try:
+                self._extract_graphs(
+                    skip_prefill=skip_prefill_warmup,
+                    skip_decode=skip_decode_warmup,
+                    skip_encoder=skip_encoder_warmup,
+                    native_compile_only=native_compile_only,
+                )
+            except Exception as e:  # noqa: BLE001 - raised again after the barrier
+                failure = e
             logger.info("Barrier: waiting for all ranks to finish graph extraction")
-            tp_barrier()
-            if not native_compile_only:
-                # graph.hlo -> XLA compilation. Native fork workers have
-                # already persisted their StableHLO-derived NEFFs.
-                self.model_runner.parallel_compile()
+            self._tp_stage_barrier(failure, "graph extraction")
+            failure = None
+            try:
+                if not native_compile_only:
+                    # graph.hlo -> XLA compilation. Native fork workers have
+                    # already persisted their StableHLO-derived NEFFs.
+                    self.model_runner.parallel_compile()
+            except Exception as e:  # noqa: BLE001 - raised again after the barrier
+                failure = e
             logger.info("Barrier: waiting for all ranks to finish compilation")
-            tp_barrier()
+            self._tp_stage_barrier(failure, "compilation")
 
         # Re-decorate the compiled model so a fresh wrapper loads the just-flushed
         # package and dispatches each warmup bucket, in place of a re-trace.
@@ -2137,6 +2663,7 @@ class NeuronWorker(WorkerBase):
         # bucket. Native backend and caching-precompile only. A later warm start
         # loads the package automatically, so no explicit load call runs.
         self._save_compile_cache_artifacts()
+        self._write_prepare_done_marker(compilation_elapsed)
 
         num_batched_tokens_buckets = (
             self.model_runner.neuron_config.num_batched_tokens_buckets
@@ -2598,8 +3125,12 @@ class NeuronWorker(WorkerBase):
         jobs: list[tuple],
         *,
         native_compile_only: bool = False,
+        min_lanes: int = 1,
     ) -> bool:
         """Send target-model trace jobs to the parallel-trace fork pool.
+
+        ``min_lanes`` is the least number of lanes the native pool may run (see
+        ``_min_trace_lanes``).
 
         Returns True if the pool ran. Returns False when parallel trace is
         disabled and the caller must use the in-process sequential path.
@@ -2630,11 +3161,19 @@ class NeuronWorker(WorkerBase):
                     "NEURON_COMPILE_SERVICE_SOCKET",
                     f"/tmp/neuron_compile_service_{os.getuid()}_{os.getppid()}.sock",
                 )
-                parallel_trace(
-                    jobs=jobs,
-                    parent_rank=self.rank,
-                    native_compile_only=True,
-                )
+                with _trace_pool_lanes(len(jobs), min_lanes) as lanes:
+                    t0 = time.perf_counter()
+                    parallel_trace(
+                        jobs=jobs,
+                        parent_rank=self.rank,
+                        native_compile_only=True,
+                    )
+                    # For the prepare-done marker (_write_prepare_done_marker).
+                    self._trace_pool_stats = {
+                        "trace_jobs": len(jobs),
+                        "lanes": lanes,
+                        "trace_s": round(time.perf_counter() - t0, 3),
+                    }
             else:
                 # The fork-children meta-swap the model's params/buffers, but the
                 # SPMD rank tensors live on the vLLM group objects (not the model),
@@ -2772,6 +3311,7 @@ class NeuronWorker(WorkerBase):
             )
 
         page_copy_jobs = []
+        page_copy_groups = []
         page_copy_builder = getattr(
             type(self.model_runner), "build_kv_cache_page_copy_trace_jobs", None
         )
@@ -2801,7 +3341,9 @@ class NeuronWorker(WorkerBase):
                 )
                 run_parallel_trace = False
         if run_parallel_trace and self._run_parallel_trace_jobs(
-            target_jobs, native_compile_only=native_compile_only
+            target_jobs,
+            native_compile_only=native_compile_only,
+            min_lanes=self._min_trace_lanes(len(target_jobs), len(page_copy_groups)),
         ):
             # The native pool already compiled the drafter graphs. The XLA route
             # captures them here, sequentially against ``self.device``.
@@ -2828,6 +3370,36 @@ class NeuronWorker(WorkerBase):
         if not skip_encoder:
             self._extract_encoder_graphs()
 
+    @staticmethod
+    def _min_trace_lanes(num_jobs: int, num_page_copy_groups: int) -> int:
+        """Return the least lane count that leaves a complete precompile package.
+
+        Each cache page-copy group is one compiled instance of the same module
+        class. torch names a package entry after the function (qualified name
+        and first line), so the instances share one entry, and recording an
+        entry replaces the one recorded before. Two groups traced in one lane
+        leave the graphs of one of them: the package then lacks a layout, and a
+        server that restores it traces that layout again (or stops, with
+        ``VLLM_NEURON_NO_COMPILE``). Groups in separate lanes are exported one by
+        one and merged by the parent.
+
+        The groups are the last jobs, and Lite deals jobs to lanes in turn
+        (``_partition_round_robin``), so as many lanes as groups keeps the
+        groups apart. Two lanes is the floor whenever there are two jobs: a
+        single lane has not produced a package that restores in full.
+
+        Examples:
+            >>> NeuronWorker._min_trace_lanes(7, 2)
+            2
+            >>> NeuronWorker._min_trace_lanes(9, 3)
+            3
+            >>> NeuronWorker._min_trace_lanes(1, 0)
+            1
+        """
+        if num_jobs < 2:
+            return 1
+        return max(2, num_page_copy_groups)
+
     def _has_hybrid_trace_jobs(self, native_compile_only: bool) -> bool:
         """Return whether native V2 trace jobs belong to a hybrid model.
 
@@ -2836,6 +3408,18 @@ class NeuronWorker(WorkerBase):
         from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
 
         if not native_compile_only or not self.vllm_config.use_v2_model_runner:
+            return False
+        # The grouping exists for graph breaks: a hybrid model that compiles its
+        # recurrent cache access as explicit child regions splits the forward
+        # into several graphs, and Dynamo resume functions do not survive the
+        # lane merge. A model that compiles in one full graph (for example the
+        # Qwen3.5 contrib model) has no graph breaks and no resume functions,
+        # so its buckets can trace in separate lanes.
+        runner = self.model_runner
+        model = getattr(runner, "model", None)
+        if getattr(runner, "_fullgraph_enabled", False) and not getattr(
+            model, "uses_explicit_neuron_compile_regions", False
+        ):
             return False
         # The target's recurrent compile regions need grouping whatever the
         # drafter is. The runner rejects drafters that cannot keep the state.
@@ -3111,7 +3695,11 @@ class NeuronWorker(WorkerBase):
         if decode_ctx_buckets is None:
             return [(b, max_model_len) for b in num_seqs_buckets]
 
-        ctx_buckets_with_fallback = list(decode_ctx_buckets) + [max_model_len]
+        from vllm_neuron.utils.bucket_utils import decode_ctx_buckets_with_fallback
+
+        ctx_buckets_with_fallback = decode_ctx_buckets_with_fallback(
+            decode_ctx_buckets, max_model_len
+        )
         return [(b, s) for b in num_seqs_buckets for s in ctx_buckets_with_fallback]
 
     def _extract_decode_graphs_sequential(self, targets: list[tuple[int, int]]) -> None:

@@ -3,7 +3,7 @@ myst:
   html_meta:
     description: "Ahead-of-time CPU compilation and NEFF extraction"
     content_type: "conceptual-deep-dive"
-    date-modified: "2026-06-22"
+    date-modified: "2026-12-21"
 ---
 
 # CPU Compilation
@@ -59,6 +59,69 @@ Speedups are only realized when the number of graphs to compile exceeds the
 worker count — if there are fewer graphs than workers, additional workers
 provide no benefit. Even with many graphs, scaling is bounded by available CPU
 and memory resources.
+
+## Building One Rank at a Time
+
+A CPU-compile `vllm serve` starts every rank of the engine, and all of them
+trace at the same time. `vllm_neuron.vllm.prepare_rank` builds a single rank in
+one process, with no API server and no other rank:
+
+```bash
+VLLM_NEURON_CPU_COMPILE=1 NEURON_PLATFORM_TARGET_OVERRIDE=trn2 \
+python -m vllm_neuron.vllm.prepare_rank --rank 3 <the arguments of `vllm serve`>
+```
+
+Use the environment and the arguments of the full CPU-compile build without
+change (`NEURON_VISIBLE_DEVICES` still lists the cores of all ranks). The
+process traces the graphs of rank 3, compiles the NEFFs that the NEFF cache
+does not have, saves the precompile package of rank 3 and exits with code 0.
+One run for each rank leaves the same NEFFs and the same per-rank packages as
+one full CPU-compile engine, so the runs can be scheduled independently: one
+after another on a small machine, all at once on a large one, or on several
+machines that share (or later merge) the cache directory.
+
+- **Process groups.** The process creates its `torch.distributed` groups on
+  torch's `fake` backend (`vllm_neuron/parallel/peerless.py`). A group keeps its
+  rank, size, name and replica mesh, and the trace needs nothing else, because
+  collectives are lowered into the graph. Nothing is sent between ranks and no
+  port is used.
+- **Trace lanes.** `NEURON_LIBTORCH_PARALLEL_TRACE_WORKERS`, capped at the
+  number of trace jobs. Unset, it is the number of CPUs in the affinity mask of
+  the process, and at least 2. Each lane is a process on about one CPU. The
+  value 1 is refused: see [Trace lanes](#trace-lanes).
+- **Compilation.** Each rank process has its own compilation service. The NEFF
+  cache is locked per graph across processes, so rank processes that run at
+  the same time on one cache directory compile each graph once.
+- **Package location.** `$VLLM_CACHE_ROOT/neuron/torch_compile/<fingerprint>/dp_0/rank_<k>`,
+  as in the full engine. With `VLLM_NEURON_PREPARE_DONE_DIR` set, the worker
+  writes `rank_<k>.json` there after the package is saved.
+- **Existing package.** A CPU-compile process cannot restore a package (the
+  restore loads NEFFs onto a device), so the process empties the directory of
+  its rank before the first compile and builds the package again. It does not
+  touch the directories of the other ranks. Do not move or delete the whole
+  `torch_compile` directory in a launch script while other ranks may be running.
+- **Scope.** One replica on one node (`data_parallel_size == 1`,
+  `nnodes == 1`), CPU-compile mode only. The process cannot serve.
+
+## Trace Lanes
+
+Each rank forks a pool of trace lanes. A lane is a process that traces its
+jobs one after another. `NEURON_LIBTORCH_PARALLEL_TRACE_WORKERS` sets the
+number of lanes. Unset, a full engine uses the usable vCPUs divided by the
+ranks of the node.
+
+A precompile package traced on one lane is incomplete. The KV cache page-copy
+module is compiled once for each cache layout, and torch stores the graphs of
+every instance of a function under one package entry, where a later record
+replaces an earlier one. Two layouts traced in one process leave the graphs of
+one layout. A server that restores such a package traces the other layout
+again at startup, or stops when `VLLM_NEURON_NO_COMPILE=1` is set. Layouts
+traced in separate lanes are exported one by one and merged.
+
+The engine therefore runs as many lanes as there are page-copy job groups, and
+2 at least, when the pool has two jobs or more. It raises a lower value, set or
+default, and logs a warning. A TP8 engine on fewer than 16 vCPUs gets 2 lanes
+for each rank in place of 1.
 
 ## Using Remote Cache for Production Deployments
 

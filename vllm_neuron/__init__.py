@@ -11,6 +11,15 @@ import warnings
 # With "-1", vLLM disables Triton and its host ops use the PyTorch path.
 os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 
+# Name the native route explicitly, before the first Lite import. vLLM Neuron
+# runs native when VLLM_NEURON_BACKEND is unset (envs.is_native_backend), but
+# Lite only recognises the route when the variable says so. When unset, Lite
+# keeps its XLA-route defaults: it leaves Dynamo caching-precompile and the
+# AOTAutograd cache off (so every warm start re-traces every bucket) and installs
+# its XLA torch overrides. ``setdefault`` semantics: an explicit value wins.
+if not os.environ.get("VLLM_NEURON_BACKEND", "").strip():
+    os.environ["VLLM_NEURON_BACKEND"] = "neuron_native"
+
 # Seed the LNC degree HERE, before the first Lite import. Lite sets
 # NEURON_LOGICAL_NC_CONFIG to its own default when the variable is unset, and NRT,
 # the compiler flag, and the NKI launch grids all read the variable. So the
@@ -305,6 +314,22 @@ from vllm_neuron.vllm.patches.accelerator_empty_cache_patch import (
 )
 
 apply_accelerator_empty_cache_patch()
+
+# Lite restores a native graph's NEFF by graph alone, not by its compiler
+# arguments, so two compiles of one graph with different arguments in one NEFF
+# cache restore the first one's NEFF. See the patch module docstring.
+if envs.is_native_backend():
+    from vllm_neuron.vllm.patches.neff_args_index_patch import apply_neff_args_index_patch
+
+    apply_neff_args_index_patch()
+
+    # Build on one machine, measure on another: package directories named by rank
+    # (VLLM_NEURON_PRECOMPILE_DIR_BY_RANK) and no-compile mode (VLLM_NEURON_NO_COMPILE).
+    # Both off by default. Installed after the neff-args patch so the no-compile check
+    # runs first. See the patch module docstring.
+    from vllm_neuron.vllm.patches.build_measure_patch import apply_build_measure_patches
+
+    apply_build_measure_patches()
 
 # Replica-mesh patches are installed by NeuronWorker.init_device() right before
 # it calls _init_neuron_distributed_environment_and_runtime(). That location

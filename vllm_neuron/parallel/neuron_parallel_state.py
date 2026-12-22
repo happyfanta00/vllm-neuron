@@ -1169,6 +1169,12 @@ def init_neuron_distributed_environment(
     # every group (Neuron + vLLM-internal) declares its full replica mesh.
     _install_mesh_patches()
 
+    # A single-rank build (vllm_neuron.vllm.prepare_rank) has no other rank to
+    # rendezvous with: create every group without peers. Off in every other run.
+    from vllm_neuron.parallel import peerless
+
+    peerless.install()
+
     # 1. vLLM distributed init (dist.init_process_group + _WORLD)
     init_distributed_environment(
         world_size=world_size,
@@ -2067,6 +2073,10 @@ def world_barrier(timeout: timedelta | None = None):
     PrivateUse1HooksInterface is not registered. This helper goes directly
     to the gloo cpu_group on the world coordinator, skipping that codepath.
     """
+    from vllm_neuron.parallel import peerless
+
+    if peerless.enabled():
+        return  # a single-rank build has no other rank to wait for
     from vllm.distributed.parallel_state import get_world_group
 
     timeout = timeout or _default_barrier_timeout()
@@ -2083,6 +2093,10 @@ def tp_barrier(timeout: timedelta | None = None):
     correct scope for graph capture and compilation coordination, since
     each TP group (one model replica) captures and compiles independently.
     """
+    from vllm_neuron.parallel import peerless
+
+    if peerless.enabled():
+        return  # a single-rank build has no other rank to wait for
     from vllm.distributed.parallel_state import get_tp_group
 
     timeout = timeout or _default_barrier_timeout()
@@ -2090,6 +2104,43 @@ def tp_barrier(timeout: timedelta | None = None):
     if group.world_size > 1:
         group.cpu_group.set_timeout(timeout)
         group.cpu_group.barrier().wait(timeout=timeout)
+
+
+def tp_barrier_with_status(failed: bool = False, timeout: timedelta | None = None) -> bool:
+    """TP-group barrier that also tells every rank whether any rank failed.
+
+    A plain barrier does not return on the healthy ranks when one rank raised
+    before it: they wait for the full barrier timeout, the engine core waits
+    for their replies, and the server neither starts nor exits. Here each rank
+    contributes one flag, summed over the group on the Gloo CPU group (the same
+    group ``tp_barrier`` uses, called the same direct way). A rank that failed
+    still calls this, with ``failed=True``, so the group stays in step.
+
+    Args:
+        failed: True when this rank failed in the stage this barrier ends.
+        timeout: Barrier timeout. The default is ``VLLM_NEURON_BARRIER_TIMEOUT``.
+
+    Returns:
+        bool: True when at least one rank of the TP group reported a failure.
+    """
+    from vllm_neuron.parallel import peerless
+
+    if peerless.enabled():
+        return failed  # a single-rank build has no other rank to hear from
+    import torch
+    from torch.distributed import AllreduceOptions, ReduceOp
+    from vllm.distributed.parallel_state import get_tp_group
+
+    timeout = timeout or _default_barrier_timeout()
+    group = get_tp_group()
+    if group.world_size <= 1:
+        return failed
+    flag = torch.tensor([1 if failed else 0], dtype=torch.int32)
+    options = AllreduceOptions()
+    options.reduceOp = ReduceOp.SUM
+    group.cpu_group.set_timeout(timeout)
+    group.cpu_group.allreduce([flag], options).wait(timeout=timeout)
+    return int(flag.item()) > 0
 
 
 def _default_barrier_timeout() -> timedelta:

@@ -4,6 +4,28 @@ The vLLM Neuron plugin is the recommended serving solution for large language mo
 
 > **If you are using vLLM with NxD Inference (0.5.x plugin version),** see the [release-0.5.3 branch](https://github.com/aws-neuron/private-vllm-neuron/tree/release-0.5.3) and the [NxD Inference + vLLM documentation](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/libraries/nxd-inference/index.html). To migrate to the plugin based on 0.21.0+, see the [migration guide](docs/getting-started/migration-nxdi-to-vllm-neuron.md).
 
+## Agent-Friendly Features
+
+vLLM Neuron supports coding agents that build, measure and replace model code in a loop.
+
+vLLM Neuron builds on CPU hosts and serves on Trainium with:
+
+- [CPU compilation](docs/design/compilation/cpu_compilation.md) that traces and compiles with no Neuron device and produces the same graphs as the device server
+- Precompile packages named by rank that restore on any NeuronCores without a trace or a compile
+- Per-rank builds that run each tensor-parallel rank in its own process, in any order
+- No-compile serving that reports a missing or stale build artifact instead of compiling on the device
+- In-place graph swap on a running server in under 30 seconds, with weights and KV cache kept
+- A declared [evaluation interface](docs/design/compilation/evaluation_interface.md) for build and benchmark systems
+
+vLLM Neuron starts fast and fails fast with:
+
+- Warm starts that restore every compiled graph from its precompile package (Qwen3.5-27B at TP8: from 13 minutes to under 2)
+- Parallel trace lanes on a cold start, one graph per lane
+- NEFF cache keys free of file paths and line numbers, so the same code in another directory reuses its NEFFs
+- NEFF lookup by graph and compiler arguments
+- Builds that complete on small hosts (TP8 on 8 CPUs)
+- A non-zero exit when any rank fails at startup
+
 ## Installation
 
 ```bash

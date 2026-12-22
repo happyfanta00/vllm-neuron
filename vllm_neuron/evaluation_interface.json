@@ -1,0 +1,18 @@
+{
+  "interface": 1,
+  "features": [
+    "cpu_compile",
+    "package_by_rank",
+    "no_compile",
+    "prepare_marker",
+    "resident_swap",
+    "prepare_rank"
+  ],
+  "validated_with": {
+    "vllm": "0.32.0",
+    "torch": "2.13.0",
+    "libtorch-neuronx-lite": "2.13.0.1.0.4089+71ce3449",
+    "neuronx-cc": "2.28.7631.0+8f7b0cf5",
+    "nki": "0.7.0+37713544100.gfede04bb"
+  }
+}
